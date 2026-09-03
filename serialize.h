@@ -6,12 +6,13 @@
 #include <stdio.h>
 #include <string.h>
 
-inline int Serialize_WriteSync(int Stream, uint32_t Sync)               { return write(Stream, &Sync, sizeof(uint32_t)); }
-inline int Serialize_WriteName(int Stream, const char *Name)            { return write(Stream, Name, strlen(Name)+1); }
 // inline int Serialize_WriteData(int Stream, const void *Data, int Bytes) { return write(Stream, Data, Bytes); }
 // inline int Serialize_ReadData (int Stream, void *Data, int Bytes)       { return read (Stream, Data, Bytes); }
 int Serialize_WriteData(int Stream, const void *Data, int Bytes);
 int Serialize_ReadData (int Stream, void *Data, int Bytes);
+
+inline int Serialize_WriteSync(int Stream, uint32_t Sync)               { return Serialize_WriteData(Stream, &Sync, sizeof(uint32_t)); }
+inline int Serialize_WriteName(int Stream, const char *Name)            { return Serialize_WriteData(Stream, Name, strlen(Name)+1); }
 
 inline int Serialize_WriteSync(FILE *Stream, uint32_t Sync)               { return fwrite(&Sync, 1, sizeof(uint32_t), Stream); }
 inline int Serialize_WriteName(FILE *Stream, const char *Name)            { return fwrite(Name,  1, strlen(Name)+1,   Stream); }

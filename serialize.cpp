@@ -5,7 +5,12 @@
 #include "serialize.h"
 
 int Serialize_WriteData(int Stream, const void *Data, int Bytes)
-{ return write(Stream, Data, Bytes); }
+{ int Done=0;                                                                                    // write(2) may transfer fewer bytes than asked for
+  for( ; Done<Bytes; )                                                                           // so keep writing until all of them are gone
+  { int Len=write(Stream, (const uint8_t *)Data+Done, Bytes-Done);
+    if(Len<0) return Len;
+    Done+=Len; }
+  return Done; }
 
 int Serialize_ReadData (int Stream, void *Data, int Bytes)
 { int Done=0;
