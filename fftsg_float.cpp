@@ -1,4 +1,26 @@
 /*
+    Takuya Ooura's General Purpose FFT Package, file "fftsg.c".
+
+        https://www.kurims.kyoto-u.ac.jp/~ooura/fft.html
+
+    Copyright Takuya OOURA, 1996-2001.
+
+        "You may use, copy, modify and distribute this code for any purpose
+         (include commercial use) and without fee. Please refer to this
+         package when you modify this code."
+
+    This copy differs from Ooura's original as follows:
+
+      - all floating point arithmetic is single precision (float) rather
+        than double;
+      - makeipt() has been moved above makewt() and declared static.
+
+    Ooura's terms permit modification and redistribution without fee and are
+    compatible with the GNU General Public License, under which the rest of
+    this program is distributed. This file remains under Ooura's terms.
+*/
+
+/*
 Fast Fourier/Cosine/Sine Transform
     dimension   :one
     data length :power of 2
