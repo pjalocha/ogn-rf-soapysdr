@@ -224,7 +224,7 @@ template <class Type>
      memcpy(Data+Full, Buffer.Data+HeadMargin, CopyLen*sizeof(Type)); Full+=CopyLen; return Full; }
 
    int CopySample(const SampleBuffer<Type> &Buffer, int Idx)    // copy just one sample (but can be more than one value)
-   { Allocate(Buffer->Len);
+   { Allocate(Buffer.Len);
      Full=Buffer.Len; Len=Buffer.Len; Rate=Buffer.Rate; Time=Buffer.Time+Idx/Rate; Date=Buffer.Date; RxID=Buffer.RxID; Freq=Buffer.Freq;
      memcpy(Data, Buffer.Data + Idx*Len, Len*sizeof(Type));
      return Size; }
