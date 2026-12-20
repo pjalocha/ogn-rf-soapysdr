@@ -31,6 +31,8 @@
 
 #include <math.h>
 
+#include <algorithm>
+
 // #include "alloc.h"
 #include "asciitime.h"
 #include "thread.h"
@@ -61,31 +63,57 @@ class RTLSDR                     // RTL-SDR receiver
    int           StageGain[8][32]; //
 
    uint64_t      BytesRead;        // Counts number of bytes read (1 sample = 2 bytes: I/Q)
-   int         (*Callback)(uint8_t *Buffer, int Samples, double SampleTime, double SamplePeriod, void *Contex);
+   int         (*Callback)(uint8_t *Buffer, int Samples, double SampleTimestamp, double SamplePeriod, void *Contex);
    void         *CallbackContext;
 
 #ifndef __MACH__ // _POSIX_TIMERS
    clockid_t     RefClock;           // CLOCK_REALTIME, CLOCK_MONOTONIC or CLOCK_MONOTONIC_RAW
 #endif
 
-   double        SampleTime;         // [sec] time when a batch of samples starts
+   uint32_t      SampleIndex;        //
+   double        SampleTimestamp;    // [sec] time when a batch of samples starts
    double        StartTime;          // [sec] time when acquisition started
    double        AverPeriod;         // [sec] averaging period for TimeRef, TimeRef_DMS and SamplePeriod
    double        SamplePeriod;       // [sec] time per sample
    double        PrevTime;           // [sec]
-   double        SampleTime_DMS;     // [sec^2] mean square variation of SampleTime
+   double        SampleTimestamp_DMS; // [sec^2] mean square variation of SampleTimestamp
+   double        SampleTimestamp_Ofs; // [sec]
+
+   static const int TimestampPipeSize = 1024;
+   int      TimestampPipePtr;
+   double   TimestampPipe[TimestampPipeSize];
+   uint32_t SampleIdxPipe[TimestampPipeSize];
+
+   static const int RateErrPipeSize=32;
+   int     RateErrPipePtr;
+   float   RateErrPipe[RateErrPipeSize];
+   float   AsyncRateErr;
 
   public:
    RTLSDR()
    { DeviceIndex=0; Device=0; Callback=0; CallbackContext=0; // Gain=0;
-     AverPeriod=100.0;
 #ifndef __MACH__ // _POSIX_TIMERS
      RefClock=CLOCK_REALTIME;
 #endif
-   }
+     SampleIndex=0;
+     AverPeriod=10.0;
+     AsyncRateErr=0.0;
+     TimestampPipe_Clear();
+     RateErrPipe_Clear(); }
 
   ~RTLSDR()
    { Close(); FreqRaster=0; }
+
+   void TimestampPipe_Clear(void)
+   { for(int Idx=0; Idx<TimestampPipeSize; Idx++)
+     { TimestampPipe[Idx]=0;
+       SampleIdxPipe[Idx]=0; }
+     TimestampPipePtr=0; }
+
+   void RateErrPipe_Clear(void)
+   { for(int Idx=0; Idx<RateErrPipeSize; Idx++)
+     { RateErrPipe[Idx]=0; }
+     RateErrPipePtr=0; }
 
    bool isOpen(void) const { return Device!=0; }
 
@@ -131,6 +159,7 @@ class RTLSDR                     // RTL-SDR receiver
    int     setFreqCorrection(int PPM)           { return rtlsdr_set_freq_correction(Device, PPM); }  // [PPM] (Part-Per-Million)
    int     getFreqCorrection(void)              { return rtlsdr_get_freq_correction(Device); }       // (fast call)
 
+   // int setTunerBandwidth(int Bandwidth) { return 0; } // dummy
    int setTunerBandwidth(int Bandwidth) { return rtlsdr_set_tuner_bandwidth(Device, Bandwidth); }    // [Hz]
    // int setTunerBandwidth(int Bandwidth) { return rtlsdr_set_if_bandwidth(Device, Bandwidth); }    // [Hz]
 #ifdef NEW_RTLSDR_LIB
@@ -144,21 +173,25 @@ class RTLSDR                     // RTL-SDR receiver
    int getTunerStageGains(int Stage, int32_t *Gain, char *Description=0) { return rtlsdr_get_tuner_if_gains(Device, Stage, Gain, Description); }
 #endif
    // int setTunerGain(int Gain) { return rtlsdr_set_tuner_gain(Device, Gain); }    // [0.1 dB]    set tuner gain when in manual mode
-   int setTunerGain(int Gain) { return rtlsdr_set_tuner_gain(Device, getTunerClosestGain(Gain)); }
+   int setTunerGain(int Gain)
+   { int Idx=0;
+     int Ret=rtlsdr_set_tuner_gain(Device, getTunerClosestGain(Idx, Gain)); if(Ret<0) return Ret;
+     return Idx; }
+
    int getTunerGain(void)     { return rtlsdr_get_tuner_gain(Device); }
    int getTunerMaxGain(void)  { return Gain[Gains-1]; }
    int getTunerMinGain(void)  { return Gain[      0]; }
 
-   int getTunerClosestGain(int ReqGain) const                         // find the closest gain to the requested one
-   { int Idx=getTunerClosestGainIdx(ReqGain);
+   int getTunerClosestGain(int &Idx, int ReqGain) const               // find the closest gain to the requested one
+   { Idx=getTunerClosestGainIdx(ReqGain);
      if(Idx<0) return ReqGain;
-     return Gain[Idx]; }
+     return Gain[Idx]; }                                              // [0.1dB]
 
    int getTunerClosestGainIdx(int ReqGain) const                      // find the closest gain to the requested one
    { if(Gains==0) return -1;                                          // if table empty then return the same gain
      if(ReqGain>=Gain[Gains-1]) return Gains-1;                       // if above the max. gain the return max. gain
      if(ReqGain<=Gain[      0]) return 0;                             // if below the minimum gain then return the minimum gain
-     int Idx=1;                                                       // 
+     int Idx=1;                                                       //
      while(ReqGain>Gain[Idx]) Idx++;                                  // walk through the table to find the first gain lower or equal
      int D0 = ReqGain-Gain[Idx-1];
      int D1 = Gain[Idx]-ReqGain;
@@ -202,9 +235,16 @@ class RTLSDR                     // RTL-SDR receiver
    { struct timeval now; gettimeofday(&now, 0); return now.tv_sec + 1e-6*now.tv_usec; }
 #endif
 
-    int     setSampleRate(uint32_t SampleRate)  { SamplePeriod = 1.0/SampleRate; SampleTime_DMS=0.0001*0.0001;
-                                                  return rtlsdr_set_sample_rate(Device, SampleRate); } // [samples-per-second]
-   uint32_t getSampleRate(void)                 { return rtlsdr_get_sample_rate(Device); }
+    int setSampleRate(uint32_t SampleRate)
+    { SamplePeriod = 1.0/SampleRate;
+      SampleTimestamp_DMS=0.001*0.001;
+      SampleTimestamp_Ofs=0;
+      TimestampPipe_Clear();
+      RateErrPipe_Clear();
+      return rtlsdr_set_sample_rate(Device, SampleRate); } // [samples-per-second]
+
+   uint32_t getSampleRate(void)
+   { return rtlsdr_get_sample_rate(Device); }
 
    int getDeviceIndexBySerial(const char *Serial) { return rtlsdr_get_index_by_serial(Serial); }
 
@@ -250,7 +290,8 @@ class RTLSDR                     // RTL-SDR receiver
    void PrintBandwidths(void) const
    { printf("RTLSDR::Bandwidth[%d] =", Bandwidths); for(int Idx=0; Idx<Bandwidths; Idx++) printf(" %5.3f", 1e-6*Bandwidth[Idx]); printf(" [MHz]\n"); }
 
-   double SampleTimeJitter(void) { return sqrt(SampleTime_DMS); }
+   double SampleTimestampJitter(void) { return sqrt(SampleTimestamp_DMS); }               // [sec]
+   double SampleTimestampOfs   (void) { return      SampleTimestamp_Ofs ; }               // [sec]
 
    static void StaticCallback(unsigned char *Buffer, uint32_t Len, void *Contex)          // callback that receives the data
    { RTLSDR *This = (RTLSDR *)Contex; This->ClassCallback(Buffer, Len); }                 // "This" points now to this class instance
@@ -260,6 +301,24 @@ class RTLSDR                     // RTL-SDR receiver
      int Samples = Len/2;                                                                 // number of samples is half the buffer size
      BytesRead+=Len;                                                                      // count number of bytes read
      double ReadTime=getTime();                                                           // read the time at this moment
+
+     double PrevReadTime = TimestampPipe[TimestampPipePtr];
+     TimestampPipe[TimestampPipePtr]=ReadTime;
+     uint32_t PrevIndex = SampleIdxPipe[TimestampPipePtr];
+     SampleIdxPipe[TimestampPipePtr]=SampleIndex;
+     TimestampPipePtr+=1; TimestampPipePtr &= TimestampPipeSize-1;
+     if(PrevReadTime>0)
+     { double Time=ReadTime-PrevReadTime;
+       uint32_t Samples=SampleIndex-PrevIndex;
+       float RateErr = -(Time-Samples*SamplePeriod)/Samples*1e6;
+       RateErrPipe[RateErrPipePtr]=RateErr;
+       float Buff[RateErrPipeSize];
+       memcpy(Buff, RateErrPipe, RateErrPipeSize*sizeof(float));
+       std::nth_element(Buff, Buff+RateErrPipeSize/2, Buff+RateErrPipeSize);
+       AsyncRateErr = Buff[RateErrPipeSize/2];
+       // printf("RateErr=%+9.3f=>%+9.3f ppm %5.4fs/%u\n", 1e6*RateErr, 1e6*AsyncRateErr, Time, Samples);
+       RateErrPipePtr+=1; RateErrPipePtr &= RateErrPipeSize-1; }
+
 /*
      uint32_t PrevSampleIdx=SampleIdxPipe[PipeWrite];                                     // previous SampleIdx
      PipeWrite++; if(PipeWrite>=PipeSize) PipeWrite=0;                                    // advance pipe write pointer
@@ -271,25 +330,33 @@ class RTLSDR                     // RTL-SDR receiver
      double   SampleTimeDiff = ReadTime-FirstSampleTime;
      uint32_t SampleIdxDiff  = (PrevSampleIdx+Samples)-FirstSampleIdx;;
 */
-     double AcqTime = Samples * SamplePeriod;                                             // time it took to acquire these samples
-     double AverWeight = AcqTime / AverPeriod; // ratio: acquisition period : averaging period
+     double AcqTime = Samples*SamplePeriod;                                               // time it took to acquire these samples
+     // double AverWeight = AcqTime / AverPeriod; // ratio: acquisition period : averaging period
 
      int Ret=0;
      if(Callback)
      { Ret=(*(Callback))(Buffer, Samples,                                 // buffer, number of samples
-                         SampleTime - Samples*SamplePeriod, SamplePeriod, // SampleTime = time of the first sample, SamplePeriod = time period of one sample
+                         SampleTimestamp, SamplePeriod,                       // SampleTimestamp = time of the first sample, SamplePeriod = time period of one sample
                          CallbackContext);
      }
      // if(Ret) { printf("ClassCallback( , %d) Ret=%d CancelAsync()=>%d\n", Len, Ret, CancelAsync()); }
      if(Ret) { CancelAsync(); }                                           // call the user callback, if it returns non-zero, then stop data acquisition
 
-     SampleTime += Samples * SamplePeriod;            // increment predicted time for this batch
-     double TimeDiff = ReadTime - SampleTime;         // difference: time read now versus predicted time
-     SampleTime += 0.125*TimeDiff;                    // follow the ReadTime with weight 1/8 (a bit arbitrary...)
-     SampleTime_DMS += AverWeight * (TimeDiff*TimeDiff - SampleTime_DMS); // integrate the difference RMS
+     SampleIndex += Samples;
+     SampleTimestamp += Samples*SamplePeriod;              // [sec] increment predicted time for this batch
+     double TimeDiff = ReadTime-SampleTimestamp;           // [sec] difference: time read now versus predicted time
+     SampleTimestamp += (1.0/64)*TimeDiff;                 // [sec] follow the ReadTime with weight 1/64 (a bit arbitrary...)
+     // SampleTimestamp_DMS += AverWeight * (TimeDiff*TimeDiff - SampleTimestamp_DMS); // integrate the difference RMS
+     SampleTimestamp_DMS = (TimeDiff*TimeDiff*AcqTime + SampleTimestamp_DMS*(AverPeriod-AcqTime))/AverPeriod; // integrate the difference RMS
+     // SampleTimestamp_Ofs = (TimeDiff/(Samples*SamplePeriod)*AcqTime + SampleTimestamp_Ofs*(AverPeriod-AcqTime))/AverPeriod;
 
-     double PeriodDiff = (ReadTime - PrevTime) - AcqTime; // difference: measured time period to acquire this batch versus predicted time period
-     SamplePeriod += AverWeight*(PeriodDiff/Samples);
+     // double PeriodDiff = (ReadTime - PrevTime) - AcqTime; // difference: measured time period to acquire this batch versus predicted time period
+     // SamplePeriod += AverWeight*(PeriodDiff/Samples);
+     // SamplePeriod = (PeriodDiff/Samples)*AcqTime + SamplePeriod*(AverPeriod-AcqTime);
+
+     // printf("ClassCallback() TimeDiff:%+5.1fms, Jitter:%3.1fms Ofs:%+5.3fus\n",
+     //           1e3*TimeDiff, 1e3*SampleTimestampJitter(), 1e6*SampleTimestampOfs());
+
      PrevTime = ReadTime;
 
      // printf("%14.3f (%+7.3f:%+7.3f ms): RTLSDR::Callback( , %d, ) => %10.1f (%10.1f) samples/sec, %6.3f ms\r",
@@ -303,12 +370,12 @@ class RTLSDR                     // RTL-SDR receiver
      Lock.Unlock(); }
 
    // read in async. mode, call Callback() for the data being received, block, wait and return when Callback() returns non-zero
-   int ReadAsync(int (*Callback)(uint8_t *Buffer, int Samples, double SampleTime, double SamplePeriod, void *Contex)=0, void *Contex=0,
-                 int Buffers=0, int BlockSize=0)
-   { this->Callback = Callback; StartTime=SampleTime=PrevTime=getTime();
+   int ReadAsync(int (*Callback)(uint8_t *Buffer, int Samples, double SampleTimestamp, double SamplePeriod, void *Contex)=0,
+                 void *Contex=0, int Buffers=0, int BuffSize=0) // BuffSize: a multiple of 512
+   { this->Callback = Callback; StartTime=SampleTimestamp=PrevTime=getTime();
      this->CallbackContext = Contex;
-     // SampleTimePipe[0]=SampleTime; SampleIdxPipe[0]=0; PipeWrite=0; PipeRead=0;
-     return rtlsdr_read_async(Device, StaticCallback, this, Buffers, BlockSize); }
+     // SampleTimePipe[0]=SampleTimestamp; SampleIdxPipe[0]=0; PipeWrite=0; PipeRead=0;
+     return rtlsdr_read_async(Device, StaticCallback, this, Buffers, BuffSize); }
 
    int CancelAsync(void) { return rtlsdr_cancel_async(Device); }
 
@@ -336,4 +403,3 @@ class RTLSDR                     // RTL-SDR receiver
 } ;
 
 // =================================================================================
-

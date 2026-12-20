@@ -25,6 +25,7 @@
 
 #include <string.h>
 #include <math.h>
+#include <cmath>
 
 #include "fft.h"
 #include "r2fft.h"
@@ -82,7 +83,7 @@ template <class Type>
 
    void Print(void) const
    { printf("%dx%d(x%d) Rx#%u: %5.3fMHz %5.3fMsps %5.3fs %+3.1fdB, Size=%u, Full=%u Date:Time=%u%+9.6fs, Index:%10u\n",
-            Samples(), Len, sizeof(Type), RxID, 1e-6*Freq, 1e-6*Rate, Samples()/Rate, Gain, Size, Full, Date, Time, Index); }
+            Samples(), Len, (int)sizeof(Type), RxID, 1e-6*Freq, 1e-6*Rate, Samples()/Rate, Gain, Size, Full, Date, Time, Index); }
 
 /*
    void Free(void) { if(Data) delete [] Data; Data=0; Size=0; Full=0; }
@@ -490,7 +491,7 @@ template <class Float, class FFTtype> // do sliding FFT over a buffer of (comple
 /*
 template <class Float> // do sliding FFT over a buffer of (complex 16-bit) samples, produce (float/double complex) spectra
  int SlidingFFT(SampleBuffer< std::complex<Float> > &Output, SampleBuffer<int16_t> &Input,
-                DFT1d<Float> &FwdFFT, Float *Window)
+                DFTsg<Float> &FwdFFT, Float *Window)
 { int WindowSize = FwdFFT.Size;                                                        // FFT object and Window shape are prepared already
   int WindowSize2=WindowSize/2;                                                        // Slide step
   int InpSamples=Input.Full/2;                                                         // number of complex,8-bit input samples
@@ -548,6 +549,79 @@ template <class BuffType, class DataType>
   Out0[0].imag(Buff[HalfSize].real());
   Out1[0].imag(Buff[HalfSize].imag());
 }
+
+template <class Float, class FFTtype> // do sliding FFT over a buffer of (real signed 16-bit) samples, produce (float/double complex) spectra
+ int SlidingFFT(SampleBuffer< std::complex<Float> > &Output, const SampleBuffer<int16_t> &Input,
+                FFTtype &FwdFFT, Float *Window, Float InpBias=0)
+                // DFT1d<Float> &FwdFFT, Float *Window, Float InpBias=0)
+{ int WindowSize = FwdFFT.Size;                                                        // FFT object and Window shape are prepared already
+  int WindowSize2=WindowSize/2;                                                        // Slide step
+  int InpSamples=Input.Full;                                                           // number of real, 16-bit input samples
+  // printf("SlidingFFT() %d point FFT, %d input samples\n", FwdFFT.Size, InpSamples);
+  Output.Allocate((InpSamples/WindowSize2+2)*WindowSize2); Output.Len=WindowSize2;     // output is rows of spectral data
+  Output.Rate = Input.Rate/WindowSize2;
+  Output.Time = Input.Time;
+  Output.Date = Input.Date;
+  Output.RxID = Input.RxID;
+  Output.Freq = Input.Freq; // +Input.Rate/4;
+  int16_t *InpData = Input.Data;
+  std::complex<Float> *OutData = Output.Data;
+  int Slides=0;
+  { std::complex<Float> *Buffer = FwdFFT.Buffer;                        // first slide is special
+    for( int Bin=0; Bin<WindowSize2; Bin++) { Buffer[Bin].real(0); }    // half the window is empty
+    for( int Bin=WindowSize2; Bin<WindowSize; Bin++)                    // the other half contains the first input samples
+    { Buffer[Bin].real(Window[Bin]*(InpData[Bin-WindowSize2]-InpBias)); }
+    Slides++;                                                           // 1st slide done
+    for( int Bin=0; Bin<WindowSize; Bin++)                              // 2nd slide into the imag. part
+    { Buffer[Bin].imag(Window[Bin]*(InpData[Bin]-InpBias)); }
+    InpData+=WindowSize2; InpSamples-=WindowSize2; Slides++;            // count slides and input samples
+    FwdFFT.Execute();                                                   // execute FFT
+    SeparTwoReals(Buffer, OutData, OutData+WindowSize2, WindowSize);    // copy spectra into the output buffer
+    OutData+=WindowSize; }
+  for( ; InpSamples>=(2*WindowSize); InpSamples-=WindowSize)            // now the following slides
+  { std::complex<Float> *Buffer = FwdFFT.Buffer;
+    // for( int Bin=0; Bin<WindowSize; Bin++)                              // one window in real part of the FFT input
+    // { Buffer[Bin] = Window[Bin]*std::complex<Float>(InpData[Bin]-InpBias, InpData[WindowSize2+Bin]-InpBias); }
+    // InpData+=WindowSize; Slides+=2;
+    for( int Bin=0; Bin<WindowSize; Bin++)                              // one window in real part of the FFT input
+    { Buffer[Bin].real(Window[Bin]*(InpData[Bin]-InpBias)); }
+    InpData+=WindowSize2; Slides++;
+    for( int Bin=0; Bin<WindowSize; Bin++)                              // other window in the imaginary part of the FFT input
+    { Buffer[Bin].imag(Window[Bin]*(InpData[Bin]-InpBias)); }
+    InpData+=WindowSize2; Slides++;
+    // double InpSumR=0; double InpSumI=0;
+    // for( int Bin=0; Bin<WindowSize; Bin++)
+    // { InpSumR += Buffer[Bin].real()*Buffer[Bin].real();
+    //   InpSumI += Buffer[Bin].imag()*Buffer[Bin].imag(); }
+    // InpSumR/=WindowSize; InpSumI/=WindowSize;
+    FwdFFT.Execute();
+    // double OutSumR=0; double OutSumI=0;
+    // for( int Bin=0; Bin<WindowSize; Bin++)
+    // { OutSumR += Buffer[Bin].real()*Buffer[Bin].real();
+    //   OutSumI += Buffer[Bin].imag()*Buffer[Bin].imag(); }
+    // OutSumR/=WindowSize; OutSumI/=WindowSize;
+    // printf("SlidingFFT() InpSamples=%d Slides=%d, InpSumR/I=%5.3f/%5.3f. OutSumR/I=%5.3f/%5.3f\n", InpSamples, Slides, sqrt(InpSumR), sqrt(InpSumI), sqrt(OutSumR), sqrt(OutSumI));
+    SeparTwoReals(Buffer, OutData, OutData+WindowSize2, WindowSize);    // copy spectra into the output buffer
+    OutData+=WindowSize; }
+  { std::complex<Float> *Buffer = FwdFFT.Buffer;
+    int Bin;
+    for( Bin=0; Bin<WindowSize; Bin++)
+    { if(Bin>=InpSamples) break;
+      Buffer[Bin].real(Window[Bin]*(InpData[Bin]-InpBias)); }
+    for(      ; Bin<WindowSize; Bin++)
+    { Buffer[Bin].real(0); }
+    InpData+=WindowSize2; Slides++; InpSamples-=WindowSize2; if(InpSamples<0) InpSamples=0;
+    for( Bin=0; Bin<WindowSize; Bin++)
+    { if(Bin>=InpSamples) break;
+      Buffer[Bin].imag(Window[Bin]*(InpData[Bin]-InpBias)); }
+    for(      ; Bin<WindowSize; Bin++)
+    { Buffer[Bin].imag(0); }
+    InpData+=WindowSize2; Slides++; InpSamples-=WindowSize2; if(InpSamples<0) InpSamples=0;
+    FwdFFT.Execute();
+    SeparTwoReals(Buffer, OutData, OutData+WindowSize2, WindowSize);    // copy spectra into the output buffer
+    OutData+=WindowSize; }
+  Output.Full=Slides*WindowSize2;
+  return Slides; }
 
 #ifdef USE_FFTW3
 
@@ -1103,18 +1177,22 @@ template <class Float>  // convert (complex) spectra to power (energy)
 }
 
 template <class Float>  // convert (complex) spectra to power (energy) - at same time calc. the average spectra power
- Float SpectraPower(SampleBuffer<Float> &Output, const SampleBuffer< std::complex<Float> > &Input, int LowBin, int Bins)
+ Float BandSpectraPower(SampleBuffer<Float> &Output, const SampleBuffer< std::complex<Float> > &Input, int LowBin, int Bins)
 { int WindowSize=Input.Len;
   int Slides=Input.Full/WindowSize;
-  Output.Allocate(Bins,Slides);
+  Output.Allocate(Bins, Slides);
   Float *OutData=Output.Data;
   double Sum=0;
   for( int Slide=0; Slide<Slides; Slide++)
-  { std::complex<Float> *InpData=Input.Data+(Slide*WindowSize+LowBin);
+  { std::complex<Float> *InpData = Input.Data + (Slide*WindowSize+LowBin);
     for( int Bin=0; Bin<Bins; Bin++)
-    { Sum += OutData[Bin] = Power(InpData[Bin]); }
+    { Sum += (OutData[Bin]=Power(InpData[Bin]));
+      // if(std::isnan(Sum)) printf("BandSpectraPower( , , LowBin:%d, Bins:%d) WindowSize:%d Slide:%%d/%d\n",
+      //                        LowBin, Bins, WindowSize, Slide, Slides);
+    }
     OutData+=Bins; }
-  Output.Full=Bins*Slides;
+  Output.Full = Bins*Slides;
+  // printf("BandSpectraPower() AverPwr:%5.3f[%dx%d]\n", Sum/Output.Full, Bins, Slides);
   return Sum/Output.Full; }
 
 template <class Float>

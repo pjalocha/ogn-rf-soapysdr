@@ -178,6 +178,21 @@ template <class Type=float>
    int ReadData(FILE *File)
    { return fread (Data, sizeof(Type), Size, File); }
 
+   int WritePlotData(const char *FileName)
+   { FILE *File=fopen(FileName,"wt"); if(File==0) return -1;
+     int Ret=WritePlotData(File);
+     fclose(File);
+     return Ret; }
+
+   int WritePlotData(FILE *File)
+   { Type *Line = Data;
+     for(int Row=0; Row<Height; Row++)
+     { for(int Col=0; Col<Width; Col++)
+       { fprintf(File, "%3d %3d %5.3f\n", Row, Col, (double)Line[Col]); }
+       Line+=Width; fprintf(File, "\n");
+     }
+     return 0; }
+
    int WritePGM_8bpp(const char *FileName, Type LogRef=0, Type Scale=1, Type Bias=0, bool VertFlip=0) const
      { FILE *File=fopen(FileName,"wb"); if(File==0) return -1;
        fprintf(File,"P5\n%d %d 255\n", Width, Height);
@@ -203,7 +218,11 @@ template <class Type=float>
 
    int WritePNG_8bpp(const char *FileName, Type LogRef=0, Type Scale=1, Type Bias=0) const
      { FILE *File=fopen(FileName, "wb"); if(File==0) return -1;
+       int Size=WritePNG_8bpp(File, LogRef, Scale, Bias);
+       fclose(File); return Size; }
 
+   int WritePNG_8bpp(FILE *File, Type LogRef=0, Type Scale=1, Type Bias=0) const
+     {
        png_structp Struct;
        png_infop   Info;
        Struct = png_create_write_struct(PNG_LIBPNG_VER_STRING, 0, 0, 0);
@@ -235,7 +254,6 @@ template <class Type=float>
 
        png_write_end(Struct, Info);
        png_destroy_write_struct(&Struct, (png_infopp)0);
-       fclose(File);
        return Width*Height; }
 
    int WriteJPG_8bpp(int Fd, int Quality=80, Type LogRef=0, Type Scale=1, Type Bias=0, bool VertFlip=0) const

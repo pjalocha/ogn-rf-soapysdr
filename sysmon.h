@@ -45,7 +45,21 @@ double getTime(void) // read the system time at this very moment
 */
 // ===================================================================================================
 
-int getMemoryUsage(int &Total, int &Free) // get total and free RAM [kB]
+long int getProcRSS(void) // get RAM used by the currect process
+{ FILE *File=fopen("/proc/self/statm","rt"); if(File==0) return -1;
+  long int VmSize=0, VmRSS=0;
+  int Ret=fscanf(File, "%ld %ld", &VmSize, &VmRSS);
+  fclose(File); if(Ret!=2) return -1;
+  return VmRSS*sysconf(_SC_PAGESIZE); }
+
+float getProcLoadAvg(void) // get 1-minute average CPU load
+{ FILE *File=fopen("/proc/loadavg","rt"); if(File==0) return -1;
+  float Load;
+  int Ret=fscanf(File, "%f", &Load);
+  fclose(File); if(Ret!=1) return -1;
+  return Load; }
+
+int getMemoryUsage(int &Total, int &Free) // get total and free RAM [kB] in the system
 { FILE *File=fopen("/proc/meminfo","rt"); if(File==0) return -1;
   char Line[64];
   if(fgets(Line, 64, File)==0) goto Error;
@@ -232,6 +246,73 @@ template <class Float>
 Error:
   fclose(File); return -1; }
 */
+// ===================================================================================================
+
+#define WITH_DAREKFLY
+
+#ifdef WITH_DAREKFLY
+template <class Float>
+ int getBaroTemperature(Float &Temperature)
+{ const char *BMP280_Temp = "/sys/bus/iio/devices/iio:device0/in_temp_input";
+  const char *BME280_Temp = "/sys/bus/iio/devices/iio:device1/in_temp_input";
+  const char *AHT20_Temp  = "/sys/class/hwmon/hwmon5/temp1_input";
+  if(getSysValue(Temperature, BMP280_Temp, "%f")<0) {
+    if(getSysValue(Temperature, BME280_Temp, "%f")<0) {
+      if(getSysValue(Temperature, AHT20_Temp, "%f")<0) return -1;
+   }
+  }
+  Temperature*=0.001f; return 0; }
+
+template <class Float>
+ int getBaroPressure(Float &Pressure)
+{ const char *BMP280_Press = "/sys/bus/iio/devices/iio:device0/in_pressure_input";
+  const char *BME280_Press = "/sys/bus/iio/devices/iio:device1/in_pressure_input";
+  if(getSysValue(Pressure, BMP280_Press, "%f")<0) {
+    if(getSysValue(Pressure, BME280_Press, "%f")<0) return -1;
+  }
+  Pressure*=10; return 0; }
+
+template <class Float>
+ int getBaroHumidity(Float &Humidity)
+{ const char *BME280_Humid = "/sys/bus/iio/devices/iio:device1/in_humidityrelative_input";
+  const char *AHT20_Humid = "/sys/class/hwmon/hwmon5/humidity1_input";
+  if(getSysValue(Humidity, BME280_Humid, "%f")<0 || Humidity<=0)
+  { if(getSysValue(Humidity, AHT20_Humid, "%f")<0) return -1; }
+  Humidity*=0.001f; return 0; }
+#else
+template <class Float>
+ int getBaroTemperature(Float &Temperature)
+{ const char *BMx280_Temp = "/sys/bus/iio/devices/iio:device0/in_temp_input";
+  const char *AHT20_Temp  = "/sys/class/hwmon/hwmon3/temp1_input";
+  if(getSysValue(Temperature, BMx280_Temp, "%f")<0)
+  { if(getSysValue(Temperature, AHT20_Temp, "%f")<0) return -1; }
+  Temperature*=0.001f; return 0; }
+
+template <class Float>
+ int getBaroPressure(Float &Pressure)
+{ const char *BMx280_Press = "/sys/bus/iio/devices/iio:device0/in_pressure_input";
+  if(getSysValue(Pressure, BMx280_Press, "%f")<0) return -1;
+  Pressure*=10; return 0; }
+
+template <class Float>
+ int getBaroHumidity(Float &Humidity)
+{ const char *BME280_Humid = "/sys/bus/iio/devices/iio:device0/in_humidityrelative_input";
+  const char *AHT20_Humid = "/sys/class/hwmon/hwmon3/humidity1_input";
+  if(getSysValue(Humidity, BME280_Humid, "%f")<0 || Humidity<=0)
+  { if(getSysValue(Humidity, AHT20_Humid, "%f")<0) return -1; }
+  Humidity*=0.001f; return 0; }
+#endif
+
+template <class Float>
+ int getBaro(Float &Temperature, Float &Pressure, Float &Humidity)
+{ if(getBaroTemperature(Temperature)<0) return -1;
+  if(getBaroPressure   (Pressure)   <0) return -1;
+  if(getBaroHumidity   (Humidity)   <0) return -1;
+  return 0; }
+
+// ===================================================================================================
+
+
 // ===================================================================================================
 
 #if defined(__MACH__) || defined(__CYGWIN__) // for OSX we cannot read NTP status

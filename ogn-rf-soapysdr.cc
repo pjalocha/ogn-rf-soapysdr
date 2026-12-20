@@ -1,23 +1,3 @@
-/*
-    OGN - Open Glider Network - http://glidernet.org/
-    Copyright (c) 2015 The OGN Project
-
-    A detailed list of copyright holders can be found in the file "AUTHORS".
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this software.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
 #include <stdio.h>
 #include <unistd.h>
 #include <math.h>
@@ -555,7 +535,6 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
      }
 
      SoapySDRDevice_deactivateStream(SDR, Stream, 0, 0); // ( , , flags, timeNs)                  // stop streaming
-     // SoapySDRDevice_closeStream(SDR, Stream);
      SoapySDRDevice_unmake(SDR);
      printf("RF_Acq.Exec() ... Stop\n");
      StopReq=1;
@@ -607,7 +586,7 @@ template <class Float>
 #ifdef USE_FFTW3
    DFT1d<Float>     FFT;
 #endif
-#ifdef USE_FFTAV
+#ifdef WITH_AVFFT
    DFTav<Float>     FFT;
 #endif
 #ifdef USE_CLFFT
@@ -621,7 +600,7 @@ template <class Float>
    RPI_GPU_FFT      FFT;
 #elif defined(USE_FFTW3)
    DFT1d<Float>     FFT;                         // FFTsg is slower on Intel but same fast on ARM
-#elif defined(USE_FFTAV)
+#elif defined(WITH_AVFFT)
    DFTav<Float>     FFT;                         // FFTsg is slower on Intel but same fast on ARM
 #else
    DFTsg<Float>     FFT;
@@ -640,7 +619,7 @@ template <class Float>
 
 #if defined(USE_FFTW3)
    DFT1d<float>            SpectrogramFFT;             // FFT to create spectrograms
-#elif defined(USE_FFTAV)
+#elif defined(WITH_AVFFT)
    DFTav<float>            SpectrogramFFT;             // FFT to create spectrograms
 #else
    DFTsg<float>            SpectrogramFFT;             // FFT to create spectrograms
@@ -1194,7 +1173,7 @@ int main(int argc, char *argv[])
   const char *ConfigFileName = "rtlsdr-ogn.conf";
   if(argc>1) ConfigFileName = argv[1];
 
-  setDefaultCall();                                  // sef default APRS call in case the config does not contain it
+  setDefaultCall();
 
   config_t Config;
   config_init(&Config);

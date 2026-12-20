@@ -1,23 +1,3 @@
-/*
-    OGN - Open Glider Network - http://glidernet.org/
-    Copyright (c) 2015 The OGN Project
-
-    A detailed list of copyright holders can be found in the file "AUTHORS".
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this software.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
 #include "format.h"
 
 // ------------------------------------------------------------------------------------------
@@ -86,8 +66,8 @@ uint8_t Format_String(char *Out, const char *String, uint8_t MinLen, uint8_t Max
 void Format_Hex( void (*Output)(char), uint8_t Byte )
 { (*Output)(HexDigit(Byte>>4)); (*Output)(HexDigit(Byte&0x0F)); }
 
-void Format_HexBytes( void (*Output)(char), const uint8_t *Byte, uint8_t Bytes)
-{ for(uint8_t Idx=0; Idx<Bytes; Idx++) Format_Hex(Output, Byte[Idx]); }
+void Format_HexBytes( void (*Output)(char), const uint8_t *Byte, uint16_t Bytes)
+{ for(uint16_t Idx=0; Idx<Bytes; Idx++) Format_Hex(Output, Byte[Idx]); }
 
 void Format_Hex( void (*Output)(char), uint16_t Word )
 { Format_Hex(Output, (uint8_t)(Word>>8)); Format_Hex(Output, (uint8_t)Word); }
@@ -254,9 +234,9 @@ uint8_t Format_SignDec(char *Out, int32_t Value, uint8_t MinDigits, uint8_t DecP
 uint8_t Format_Hex( char *Output, uint8_t Byte )
 { (*Output++) = HexDigit(Byte>>4); (*Output++)=HexDigit(Byte&0x0F); return 2; }
 
-uint8_t Format_HexBytes(char *Output, const uint8_t *Byte, uint8_t Bytes)
-{ uint8_t Len=0;
-  for(uint8_t Idx=0; Idx<Bytes; Idx++)
+uint16_t Format_HexBytes(char *Output, const uint8_t *Byte, uint16_t Bytes)
+{ uint16_t Len=0;
+  for(uint16_t Idx=0; Idx<Bytes; Idx++)
     Len+=Format_Hex(Output+Len, Byte[Idx]);
   return Len;  }
 
@@ -308,7 +288,7 @@ uint8_t Format_Longitude(char *Out, int32_t Lon)
 // ------------------------------------------------------------------------------------------
 
 int8_t Read_Hex1(char Digit)
-{ int8_t Val=Read_Dec1(Digit); if(Val>=0) return Val; 
+{ int8_t Val=Read_Dec1(Digit); if(Val>=0) return Val;
   if( (Digit>='A') && (Digit<='F') ) return Digit-'A'+10;
   if( (Digit>='a') && (Digit<='f') ) return Digit-'a'+10;
   return -1; }

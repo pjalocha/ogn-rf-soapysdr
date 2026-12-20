@@ -71,6 +71,13 @@ class SocketAddress                    // IP address and port
      if(Address.sin_port   != Other.Address.sin_port  ) return 0;
      return Address.sin_addr.s_addr == Other.Address.sin_addr.s_addr; }
 
+   bool operator < (const SocketAddress &Other) const
+   { if(Address.sin_family != Other.Address.sin_family)
+       return Address.sin_family < Other.Address.sin_family;
+     if(Address.sin_addr.s_addr != Other.Address.sin_addr.s_addr)
+       return Address.sin_addr.s_addr < Other.Address.sin_addr.s_addr;
+     return Address.sin_port < Other.Address.sin_port; }
+
    void Init(void)
      { bzero(&Address, sizeof(Address));
        Address.sin_family = AF_INET; setIP(); }
@@ -351,7 +358,7 @@ class Socket                   // IP socket
    { return setsockopt(SocketFile, SOL_SOCKET, SO_RCVBUF, &Bytes, sizeof(Bytes)); }
 
    int getReceiveBufferSize(void)
-   { int Bytes=0; socklen_t Size;
+   { int Bytes=0; socklen_t Size=sizeof(Bytes);
      int Error=getsockopt(SocketFile, SOL_SOCKET, SO_RCVBUF, &Bytes, &Size);
      return Error<0 ? -1:Bytes; }
 
@@ -670,16 +677,21 @@ class UDP_Receiver
    // int getPort(void) const  { return Sock.}
 
    int Receive(void *Msg, int MaxBytes, SocketAddress &Source)
-   { return Sock.ReceiveFrom(Msg, MaxBytes, Source); }
+   { int Ret=Sock.ReceiveFrom(Msg, MaxBytes, Source);
+     if(Ret<0 && errno==EAGAIN) return 0;
+     return Ret; }
 
    int Receive(uint32_t *Msg, int MaxWords, SocketAddress &Source)
    { int Words=Sock.ReceiveFrom(Msg, MaxWords*sizeof(uint32_t), Source);
-     return Words<0 ? Words:Words/sizeof(uint32_t); }
+     return Words<=0 ? Words:Words/sizeof(uint32_t); }
+
+   int SendTo(const void *Msg, int Bytes, const SocketAddress &Dest)
+   { return Sock.SendTo(Msg, Bytes, Dest); }
 
 } ;
 
 // open TCP client connection to a server: return socket file number
-int openTCP(const char *HostName, int Port=80)
+inline int openTCP(const char *HostName, int Port=80)
 { struct hostent *Server = gethostbyname(HostName); if(Server==0) return -1;
   struct sockaddr_in ServerAddr;
   memset(&ServerAddr, 0x00, sizeof(struct sockaddr_in));
@@ -692,4 +704,3 @@ int openTCP(const char *HostName, int Port=80)
 #endif // of __SOCKET_H__
 
 // =========================================================================================
-

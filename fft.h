@@ -29,10 +29,16 @@
 #include <complex>
 #include <new>
 
-#ifdef USE_FFTAV // needs to install libavcodec-dev
+#ifdef WITH_AVFFT // needs to install libavcodec-dev
 extern "C" {
 #include <libavutil/mem.h>
+#include <libavcodec/version.h>
+#if LIBAVCODEC_VERSION_MAJOR >= 62
+#define OGN_AVTX 1
+#include <libavutil/tx.h>
+#else
 #include <libavcodec/avfft.h>
+#endif
 }
 #endif
 
@@ -146,13 +152,14 @@ class DFTne
 
 // ===========================================================================================
 
-#ifdef USE_FFTAV
+#ifdef WITH_AVFFT
 
+#ifndef OGN_AVTX
 template <class Float>          // works only for float, but not double
  class rDFTav                    // Real Discrete Fourier Transform
 { public:
    Float               *Buffer; // input and output buffer
-   Float               *Window; // 
+   Float               *Window; //
    RDFTContext         *Context;
    int                  Size;   // [FFT points]
    int                  Sign;   // forward or inverse
@@ -222,16 +229,27 @@ template <class Float>          // works only for float, but not double
 
 } ;
 
+#endif // !OGN_AVTX (the old RDFT API was removed with avfft.h)
+
 template <class Float>          // works only for float, but not double
  class DFTav                    // Complex Discrete Fourier Transform
 { public:
    std::complex<Float> *Buffer; // input and output buffer
+#ifdef OGN_AVTX
+   AVTXContext         *Context;
+   av_tx_fn             Tx;
+#else
    FFTContext          *Context;
+#endif
    int                  Size;   // [FFT points]
    int                  Sign;   // forward or inverse
 
   public:
-   DFTav() { Buffer=0; Context=0; Size=0; Sign=0; }
+   DFTav() { Buffer=0; Context=0;
+#ifdef OGN_AVTX
+     Tx=0;
+#endif
+     Size=0; Sign=0; }
 
   ~DFTav() { Free(); }
 
@@ -240,7 +258,12 @@ template <class Float>          // works only for float, but not double
 
    void Free(void)
    { if(Buffer) { Free(Buffer); Buffer=0; }
+#ifdef OGN_AVTX
+     if(Context) { av_tx_uninit(&Context); }
+     Tx=0;
+#else
      if(Context) { av_fft_end(Context); Context=0; }
+#endif
      Size=0; Sign=0; }
 
    int Log2(int Size)
@@ -255,8 +278,13 @@ template <class Float>          // works only for float, but not double
    int Preset(int Size, int Sign=(-1))
    { if( Context && (Size==this->Size) && (Sign==this->Sign) ) return Size;
      Free();
-     int Bits=Log2(Size); if(Bits<0) return -1;
+     if(Log2(Size)<0) return -1;
+#ifdef OGN_AVTX
+     if(av_tx_init(&Context, &Tx, AV_TX_FLOAT_FFT, Sign>0, Size, 0, AV_TX_INPLACE)<0) return -1;
+#else
+     int Bits=Log2(Size);
      Context = av_fft_init(Bits, Sign<0?0:1); if(Context==0) return -1;
+#endif
      Buffer = (std::complex<Float> *)Malloc(Size*sizeof(std::complex<Float>)); if(Buffer==0) { Free(); return -1; }
      this->Size=Size; this->Sign=Sign; return Size; }
 
@@ -274,13 +302,18 @@ template <class Float>          // works only for float, but not double
 
   std::complex<Float>& operator [] (int Idx) { return Buffer[Idx]; }  // access to input/output buffer
 
+#ifdef OGN_AVTX
+  void Execute(void) { Tx(Context, Buffer, Buffer, sizeof(AVComplexFloat)); }
+  void Process(std::complex<Float> *ExtBuffer) { Tx(Context, ExtBuffer, ExtBuffer, sizeof(AVComplexFloat)); }
+#else
   void Execute(                          void) { av_fft_permute(Context, (FFTComplex *)   Buffer); av_fft_calc(Context, (FFTComplex *)   Buffer); }
   void Process(std::complex<Float> *ExtBuffer) { av_fft_permute(Context, (FFTComplex *)ExtBuffer); av_fft_calc(Context, (FFTComplex *)ExtBuffer); }
+#endif
   // the above is tricky because the buffer needs a proper alignment and should be allocated with av_malloc()
 
 } ;
 
-#endif // USE_FFTAV
+#endif // WITH_AVFFT
 
 // ===========================================================================================
 

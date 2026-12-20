@@ -1,19 +1,4 @@
 /*
-    Declarations for Takuya Ooura's General Purpose FFT Package.
-
-    The descriptive comment below is taken from Ooura's "fftsg.c":
-
-        https://www.kurims.kyoto-u.ac.jp/~ooura/fft.html
-        Copyright Takuya OOURA, 1996-2001. Use, copying, modification and
-        distribution are permitted for any purpose and without fee, and
-        Ooura asks that the package be named when the code is modified.
-
-    The declarations themselves are part of the OGN project and are
-    distributed under the GNU General Public License, version 3 or later;
-    see the file "LICENSE".
-*/
-
-/*
 Fast Fourier/Cosine/Sine Transform
     dimension   :one
     data length :power of 2

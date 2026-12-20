@@ -45,7 +45,7 @@ template <class Float>
 
    void Free(void)
    { delete [] BitRevIdx; BitRevIdx=0;
-     delete [] Twiddle; Twiddle=0; 
+     delete [] Twiddle; Twiddle=0;
      Size=0; }
 
    // preset tables for given (maximum) processing size
@@ -85,7 +85,7 @@ template <class Float>
     void Scramble(Type Data[], int ShrinkShift)
      { int Len=Size>>ShrinkShift;
        for(int Idx=0; Idx<Len; Idx++)
-       { int rIdx=BitRevIdx[Idx]>>=ShrinkShift;
+       { int rIdx=BitRevIdx[Idx]>>ShrinkShift;
          if(rIdx>Idx)
          { Type Tmp=Data[Idx]; Data[Idx]=Data[rIdx]; Data[rIdx]=Tmp; }
        }
@@ -148,11 +148,20 @@ template <class Float>
 
    // classic radix-2 butterflies
    template <class Type>
-    inline void FFTbf(std::complex<Type> &x0, std::complex<Type> &x1, std::complex<Float> &W)
+    inline void FFTbf(std::complex<Type> &x0, std::complex<Type> &x1, const std::complex<Float> &W)
      { std::complex<Float> x1W;
-       x1W = x1 * W;
-       x1 = x0 - x1W;
-       x0 = x0 + x1W; }
+       // x1W = x1 * W;
+       // x1 = x0 - x1W;
+       // x0 = x0 + x1W;
+       // optimized by GPT: gained factor of about 4
+       const Type ar = x1.real(), ai = x1.imag();
+       const Type wr = (Type)W.real(), wi = (Type)W.imag();
+       const Type tr = ar*wr - ai*wi;
+       const Type ti = ar*wi + ai*wr;
+       const Type r0 = x0.real(), i0 = x0.imag();
+       x1 = { r0 - tr, i0 - ti };
+       x0 = { r0 + tr, i0 + ti };
+     }
 
    // special 2-point FFT for the first pass
    template <class Type>

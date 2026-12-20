@@ -1,23 +1,3 @@
-/*
-    OGN - Open Glider Network - http://glidernet.org/
-    Copyright (c) 2015 The OGN Project
-
-    A detailed list of copyright holders can be found in the file "AUTHORS".
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this software.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -34,7 +14,7 @@ class TCP_DataServer
 { public:
    int Server;                                 // server socket
    std::vector<int> Client;                    // list of client sockets
-   static int const MaxClients = 100;          // max. number of clients, if more than close the oldest
+   static int const MaxClients = 10;           // max. number of clients, if more than close the oldest
    float SendTimeout;                          // [s] timeout for sending data
 
   public:
@@ -85,11 +65,16 @@ class TCP_DataServer
    int ReceiveQueue(int Idx)
    { int Bytes;
      if(ioctl(Client[Idx], FIONREAD, &Bytes)<0) return -1;
+     if(Bytes==0)
+     { char Byte;
+       int Ret=recv(Client[Idx], &Byte, 1, MSG_PEEK|MSG_DONTWAIT);
+       if(Ret==0) return -2;                                               // peer closed the connection
+       if(Ret<0 && errno!=EAGAIN && errno!=EWOULDBLOCK) return -1; }
      return Bytes; }
 
    int Receive(char *Message, int MaxLen, int Idx)
    { if(Client[Idx]<0) return -1;
-     return recv(Client[Idx], Message, MaxLen, MSG_NOSIGNAL); }
+     return recv(Client[Idx], Message, MaxLen, 0); }
 
    int Accept(void)
    { int Count=0;
@@ -113,6 +98,7 @@ class TCP_DataServer
        // fcntl(New, F_SETFL, Flags | O_NONBLOCK);
        Client.push_back(New);
        printf("DataServer[%d]: accept client: %d (%d clients on the list)\n", Port(), New, Clients());
+       fflush(stdout);
        Count++; }
      return Count; }
 
@@ -166,7 +152,7 @@ class TCP_DataServer
      for(size_t Idx=0; Idx<Client.size(); Idx++)                     //
      { if(Client[Idx]<0) continue;
        if(send(Client[Idx], Message, MsgLen, MSG_NOSIGNAL)!=MsgLen)
-       { printf("DataServer[%d]: send() error => close client %lu\n", Port(), Idx);
+       { printf("DataServer[%d]: send() error => close client %d\n", Port(), (int)Idx);
          Close(Idx); }
      }
    }

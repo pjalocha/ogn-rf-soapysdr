@@ -29,6 +29,7 @@
 #include <libconfig.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 
 #include "thread.h"     // multi-thread stuff
@@ -59,6 +60,8 @@
 #include "dataserver.h"
 
 #include "format.h"
+#include "intmath.h"
+#include "aprsmsg.h"
 
 // ==================================================================================================
 
@@ -110,6 +113,20 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
    int    OGN_GainIdx;                          // [0.. ] index in the RTLSDR gain table
    float  OGN_MinNoise;                         // [dB] lower noise limit for automatic gain step up/down
    float  OGN_MaxNoise;                         // [dB] upper noise limit
+   static constexpr float RTLSDR_BaseNoise_dBm = -65.0; // [dBm] base RTL-SDR noise estimate at max ADC reference and 0dB correction
+   float  OGN_RSSIofs;                          // [dB] additive correction for external LNA/filter/cable gain/loss
+   float  OGN_LastNoise_dB;                     // [dB] latest measured noise relative to SDR ADC reference
+   time_t OGN_LastNoiseTime;                    // [sec] time of latest noise measurement
+   int    OGN_SameGainNoiseMeas;                // number of consecutive noise measurements with the same gain
+   time_t APRS_StatusLastTime;                  // [sec] time of last APRSmsg report
+   int    APRS_StatusMinInterval;               // [sec] minimum interval between RF status APRSmsg reports
+   int    APRS_StatusChangedInterval;           // [sec] interval for changed RF status APRSmsg reports
+   int    APRS_StatusStableInterval;            // [sec] interval for stable RF status APRSmsg reports
+   int    APRS_StatusMinNoiseMeas;              // number of same-gain noise measurements before reporting after gain change
+   int    APRS_StatusLastGainIdx;               // gain index sent in the previous APRSmsg
+   float  APRS_StatusLastNoise_dB;              // [dB] noise sent in the previous APRSmsg
+   float  APRS_StatusNoiseDelta_dB;             // [dB] change threshold for faster RF status APRSmsg reports
+   bool   APRS_StatusPendingGain;               // gain changed and waits for a fresh averaged noise measurement
 
    int    OGN_GainBackOff;                      // [sec] back-off counter for noise measurements
    std::map<int, float> NoiseMap;               // noise measured for various gains
@@ -126,15 +143,26 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
    int  FreqCorr;                               // [ppm] frequency correction applied to the Rx chip
    int  FreqRaster;                             // [Hz] use only center frequencies on this raster to avoid tuning inaccuracies
    RTLSDR SDR;                                  // SDR receiver (DVB-T stick)
-   ReuseObjectQueue< SampleBuffer<uint8_t> > OutQueue; // OGN sample batches are sent there
+   // ReuseObjectQueue< SampleBuffer<uint8_t> > OutQueue; // OGN sample batches are sent there
+   ObjectQueue< SampleBuffer<uint8_t> > OutQueue; // OGN sample batches are sent there
 
    int Async;                                   // run RF in asynchronous/continous mode
+   int Async_Slots;                             // slots/sec when Asynchronous RF acquisition
+   // double   Async_CallbackTime;
+   // double   Async_TimeStamp;
+   // double   Async_TimeErrAver;
+   // double   Async_TimeErrRMS;
+
+   std::atomic<uint32_t> Async_CallbackCount;
+   std::atomic<int>      Async_ReadActive;
+   std::atomic<int>      AsyncTimeout;          // [sec] exit when async acquisition stops calling back
    uint32_t Async_TimeSlot;                     // [sec]
    uint32_t Async_SampleIndex;
-   int Async_CenterFreq;
+   int      Async_CenterFreq;
    SampleBuffer<uint8_t> *Async_Buffer;         //
 
    Thread Thr;                                  // acquisition thread
+   Thread AsyncWatchdogThr;                     // watches async callback progress
    volatile int StopReq;                        // request to stop the acquisition thread
 
    PulseFilter PulseFilt;                       //
@@ -148,18 +176,21 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
    static const int GSM_LowEdge = 925100000;    // [Hz] E-GSM-900 band, excluding the guards of 100kHz
    static const int GSM_UppEdge = 959900000;    // [Hz]
    static const int GSM_ScanStep =   800000;    // [Hz]
-   ReuseObjectQueue< SampleBuffer<uint8_t> > GSM_OutQueue; // GSM sample batches are sent there
+   // ReuseObjectQueue< SampleBuffer<uint8_t> > GSM_OutQueue; // GSM sample batches are sent there
+   ObjectQueue< SampleBuffer<uint8_t> > GSM_OutQueue; // GSM sample batches are sent there
 
    const static uint32_t   OGN_RawDataSync = 0x254F7D01;
 
    char                    FilePrefix[16];
    int                     OGN_SaveRawData;
-   MessageQueue<Socket *>  RawDataQueue;               // sockets send to this queue should be written with a most recent raw data
+   MessageQueue<Socket *>  RawData8Queue;              // sockets send to this queue should be written with a most recent I/Q raw data
+   MessageQueue<Socket *>  RawData16Queue;             // sockets send to this queue should be written with a most recent I/Q raw data
+   MessageQueue<Socket *>  RawDataEnvQueue;            // sockets send to this queue should be written with a most recent envelope raw data
    MessageQueue<Socket *>  SpectrogramQueue;           // sockets send to this queue should be written with a most recent spectrogram
 
 #if defined(USE_FFTW3)
    DFT1d<float>            SpectrogramFFT;             // FFT to create spectrograms
-#elif defined(USE_FFTAV)
+#elif defined(WITH_AVFFT)
    DFTav<float>            SpectrogramFFT;             // FFT to create spectrograms
 #else
    DFTsg<float>            SpectrogramFFT;             // FFT to create spectrograms
@@ -180,17 +211,27 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
    uint32_t                CountLifeTimeSlots;
 
   public:
-   RF_Acq() { Config_Defaults();
-              GSM_FreqCorr=0;
-              // PulseBox.Preset(PulseBoxSize);
-              SpectrogramWindow=0;
-              StartTime=0; CountAllTimeSlots=0; CountLifeTimeSlots=0;
-              StopReq=0; Thr.setExec(ThreadExec); Async=0; Async_Buffer=0; Async_TimeSlot=0; }
+   RF_Acq()
+   { Config_Defaults();
+     GSM_FreqCorr=0;
+     // PulseBox.Preset(PulseBoxSize);
+     SpectrogramWindow=0;
+     StartTime=0; CountAllTimeSlots=0; CountLifeTimeSlots=0;
+     StopReq=0; Thr.setExec(ThreadExec);
+     Async=0; Async_Slots=2;
+     AsyncTimeout=5;
+     // Async_CallbackTime=0;
+     // Async_TimeStamp   =0;
+     // Async_TimeErrAver =0;
+     // Async_TimeErrRMS  =0;
+     Async_CallbackCount=0;
+     Async_ReadActive=0;
+     Async_Buffer=0; Async_TimeSlot=0; }
 
   ~RF_Acq() { if(SpectrogramWindow) free(SpectrogramWindow); }
 
-  void setAsync(bool Async)
-  { if(Async) Thr.setExec(ThreadExecAsync);
+  void setAsync(bool Async)                         // set asynchronous callback (continous) RF acquisition
+  { if(Async) Thr.setExec(ThreadExecAsync);         // this requires a different thread to run
          else Thr.setExec(ThreadExec); }
 
   double getLifeTime(void)
@@ -204,6 +245,14 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
     OGN_StartTime=0.350; OGN_SamplesPerRead=(900*SampleRate)/1000;          // 0.900sec slot starting at 0.350sec after PPS
     OGN_GainMode=1; OGN_Gain=600; OGN_GainIdx=(-1); OGN_GainBackOff=0;      // manual gain mode, 60.0dB
     OGN_MinNoise=2.0; OGN_MaxNoise=6.0;                                     // [dB] noise limits for automatic gain stepping
+    OGN_RSSIofs=0;
+    OGN_LastNoise_dB=0; OGN_LastNoiseTime=0;
+    OGN_SameGainNoiseMeas=0;
+    APRS_StatusLastTime=0; APRS_StatusMinInterval=60;
+    APRS_StatusChangedInterval=60; APRS_StatusStableInterval=300;
+    APRS_StatusMinNoiseMeas=3; APRS_StatusLastGainIdx=(-999);
+    APRS_StatusLastNoise_dB=0; APRS_StatusNoiseDelta_dB=1.0;
+    APRS_StatusPendingGain=0;
     HoppingPlan.setPlan(0);                                                 // depending on the world region use specific frequency (hopping) plan
     PulseFilt.Threshold=0;
     DeviceIndex=0; DeviceSerial[0]=0;
@@ -213,6 +262,8 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
     SpectrogramFFTsize=0;
     OGN_SaveRawData=0;
     FilePrefix[0]=0;
+    Async_Slots=2; AsyncTimeout=5;
+    Async_CallbackCount=0; Async_ReadActive=0;
     Thr.setExec(ThreadExec); Async=0; }
 
   int config_lookup_float_or_int(config_t *Config, const char *Path, float *Value)
@@ -244,9 +295,23 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
     config_lookup_int(Config,   "RF.BiasTee",        &BiasTee);
     config_lookup_int(Config,   "RF.OGN.GainMode",   &OGN_GainMode);
 
-    Async=0;
-    config_lookup_int(Config,   "RF.Async",          &Async);
-    if(Async) setAsync(1);
+    Async=2;
+    // config_lookup_int(Config, "RF.Async.Slots", &Async_Slots);
+    //      if(Async_Slots<1) Async_Slots=1;
+    // else if(Async_Slots>4) Async_Slots=4;
+    // else Async=1;
+
+    config_lookup_int(Config, "RF.Async", &Async);
+    Async_Slots = Async;
+    Async = Async>0;
+    setAsync(Async);
+    int Timeout=AsyncTimeout;
+    config_lookup_int(Config, "RF.AsyncTimeout", &Timeout);
+
+         if(Async_Slots<1) Async_Slots=1;
+    else if(Async_Slots>10) Async_Slots=4;
+    if(Timeout<0) Timeout=0;
+    AsyncTimeout=Timeout;
 
     config_lookup_int(Config,   "RF.OGN.SaveRawData",   &OGN_SaveRawData);
     double Freq = 0; config_lookup_float_or_int(Config, "RF.OGN.CenterFreq", &Freq); OGN_CenterFreq=(int)floor(Freq*1e6+0.5);
@@ -278,6 +343,21 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
 
     config_lookup_float_or_int(Config, "RF.OGN.MinNoise", &OGN_MinNoise);
     config_lookup_float_or_int(Config, "RF.OGN.MaxNoise", &OGN_MaxNoise);
+    config_lookup_float_or_int(Config, "RF.OGN.RSSIofs", &OGN_RSSIofs);
+    config_lookup_int(Config, "APRS.Status.Interval", &APRS_StatusStableInterval);
+    config_lookup_int(Config, "RF.APRS.StatusInterval", &APRS_StatusStableInterval);
+    config_lookup_int(Config, "RF.APRS.StatusMinInterval", &APRS_StatusMinInterval);
+    config_lookup_int(Config, "RF.APRS.StatusChangedInterval", &APRS_StatusChangedInterval);
+    config_lookup_int(Config, "RF.APRS.StatusStableInterval", &APRS_StatusStableInterval);
+    config_lookup_int(Config, "RF.APRS.StatusMinNoiseMeas", &APRS_StatusMinNoiseMeas);
+    config_lookup_float_or_int(Config, "RF.APRS.StatusNoiseDelta", &APRS_StatusNoiseDelta_dB);
+    if(APRS_StatusStableInterval<0) APRS_StatusStableInterval=0;
+    else if(APRS_StatusStableInterval<60) APRS_StatusStableInterval=60;
+    if(APRS_StatusMinInterval<0) APRS_StatusMinInterval=0;
+    if(APRS_StatusChangedInterval<0) APRS_StatusChangedInterval=0;
+    else if(APRS_StatusChangedInterval<APRS_StatusMinInterval) APRS_StatusChangedInterval=APRS_StatusMinInterval;
+    if(APRS_StatusMinNoiseMeas<1) APRS_StatusMinNoiseMeas=1;
+    if(APRS_StatusNoiseDelta_dB<0) APRS_StatusNoiseDelta_dB=0;
 
     int Latitude, Longitude, Altitude;
     int Ret = ReadPosition(Latitude, Longitude, Altitude, Config);
@@ -286,7 +366,7 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
     if( (Plan==0) && (Ret>=0) )
     { Plan=HoppingPlan.calcPlan(Latitude/50*3, Longitude/50*3); }   // decide hopping plan from position
     HoppingPlan.setPlan(Plan);
-    if(Plan>1) setAsync(0);
+    if(Plan>=2 && Plan<4) { Async=0; setAsync(0); }
 
     PulseFilt.Threshold=0;
     config_lookup_int(Config, "RF.PulseFilter.Threshold",  &PulseFilt.Threshold);
@@ -348,14 +428,29 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
 
    // int QueueSize(void) { return OutQueue.Size(); }                           // number of time-slots in the output queue
 
-   int Start(void) { StopReq=0; return Thr.Create(this, "RF_Acq"); }
-   int Stop(void)  { StopReq=1; return Thr.Join(); }
+   int Start(void)
+   { StopReq=0;
+     int Ret=Thr.Create(this, "RF_Acq");
+     if((Ret==0) && Async && (AsyncTimeout>0))
+     { AsyncWatchdogThr.setExec(ThreadExecAsyncWatchdog);
+       AsyncWatchdogThr.Create(this, "RF_Watchdog"); }
+     return Ret; }
+
+   int Stop(void)
+   { StopReq=1;
+     if(Async && SDR.isOpen()) SDR.CancelAsync();
+     int Ret=Thr.Join();
+     AsyncWatchdogThr.Join();
+     return Ret; }
 
    static void *ThreadExec(void *Context)
    { RF_Acq *This = (RF_Acq *)Context; return This->Exec(); }
 
    static void *ThreadExecAsync(void *Context)
    { RF_Acq *This = (RF_Acq *)Context; return This->ExecAsync(); }
+
+   static void *ThreadExecAsyncWatchdog(void *Context)
+   { RF_Acq *This = (RF_Acq *)Context; return This->ExecAsyncWatchdog(); }
 
    void HandleSaveRawData(const SampleBuffer<uint8_t> *Buffer)                // save requested RF buffers to a file
    { if(OGN_SaveRawData<=0) return;                                           // if save data to a file was not requested then give up
@@ -370,18 +465,49 @@ class RF_Acq                                    // acquire wideband (1MHz) RF da
        OGN_SaveRawData--; }
    }
 
-   int HandleRawDataReq(const SampleBuffer<uint8_t> *Buffer)                // send raw data to all requesting clients
-   { int Count=0;
-     char Header[256];
-     while(RawDataQueue.Size())                                             // when raw data for this slot was requested
-     { Socket *Client; RawDataQueue.Pop(Client);
+   void HandleRawDataReq(const SampleBuffer<uint8_t> *Buffer)                // send raw data to all requesting clients
+   { char Header[256];
+     while(RawData8Queue.Size())                                             // when raw data for this slot was requested
+     { Socket *Client; RawData8Queue.Pop(Client);
        sprintf(Header, "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: audio/basic\r\n\
-Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%14.3fsec.u8\"\r\n\r\n", FilePrefix, 1e-6*Buffer->Freq, 1e-6*Buffer->Rate, Buffer->Time);
+Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%14.3fsec.u8\"\r\n\r\n",
+                                       FilePrefix, 1e-6*Buffer->Freq, 1e-6*Buffer->Rate, Buffer->Time+Buffer->Date);
+       // printf("Header: %s", Header);
        Client->Send(Header);
        Client->Send(Buffer->Data, Buffer->Full);
-       Client->SendShutdown(); Client->Close(); delete Client;
-       Count++; }
-     return Count; }
+       Client->SendShutdown(); Client->Close(); delete Client; }
+     SampleBuffer<int16_t> TmpBuff;
+     while(RawData16Queue.Size())
+     { Socket *Client; RawData16Queue.Pop(Client);
+       sprintf(Header, "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: audio/basic\r\n\
+Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%14.3fsec.cs16\"\r\n\r\n",
+                                     FilePrefix, 1e-6*Buffer->Freq, 1e-6*Buffer->Rate, Buffer->Time+Buffer->Date);
+       // printf("Header: %s", Header);
+       Client->Send(Header);
+       TmpBuff.Allocate(Buffer);
+       for(int Idx=0; Idx<Buffer->Full; Idx++)
+       { int16_t Sample=Buffer->Data[Idx]; Sample<<=1; Sample-=255;
+         TmpBuff.Data[Idx]=Sample; }
+       TmpBuff.Full=Buffer->Full;
+       Client->Send(TmpBuff.Data, TmpBuff.Full*sizeof(int16_t));
+       Client->SendShutdown(); Client->Close(); delete Client; }
+     while(RawDataEnvQueue.Size())
+     { Socket *Client; RawDataEnvQueue.Pop(Client);
+       sprintf(Header, "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: audio/basic\r\n\
+Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%14.3fsec.s16\"\r\n\r\n",
+                                     FilePrefix, 1e-6*Buffer->Freq, 1e-6*Buffer->Rate, Buffer->Time+Buffer->Date);
+       // printf("Header: %s", Header);
+       Client->Send(Header);
+       TmpBuff.Allocate(Buffer);
+       for(int Idx=0; Idx<Buffer->Full; Idx+=2)
+       { int16_t I=Buffer->Data[Idx  ]; I<<=1; I-=255;
+         int16_t Q=Buffer->Data[Idx+1]; Q<<=1; Q-=255;
+         uint32_t Env = (int32_t)I*I + (int32_t)Q*Q;
+         TmpBuff.Data[Idx>>1]=IntSqrt(Env<<2); }
+       TmpBuff.Full=Buffer->Full/2;
+       Client->Send(TmpBuff.Data, TmpBuff.Full*sizeof(int16_t));
+       Client->SendShutdown(); Client->Close(); delete Client; }
+    }
 
    float MakeSpectrogram(const SampleBuffer<uint8_t> *Buffer, float RefBkgNoise)  // produce spectrogram and compressed image
    { SlidingFFT(SpectraBuffer, *Buffer, SpectrogramFFT, SpectrogramWindow);       // sliding FFT on the raw data
@@ -404,13 +530,13 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%14.3fsec.u8
        // Client->Send("HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: image/jpeg\r\nRefresh: 10\r\n\r\n");
 #ifdef WITH_JPEG
        sprintf(Header, "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: image/jpeg\r\nRefresh: 5\r\n\
-Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.jpg\"\r\n\r\n",
+Content-Disposition: inline; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.jpg\"\r\n\r\n",
            FilePrefix, 1e-6*SpectraBuffer.Freq, 1e-6*SpectraBuffer.Rate*SpectraBuffer.Len/2, (uint32_t)floor(SpectraBuffer.Date+SpectraBuffer.Time));
        Client->Send(Header);
        Client->Send(JpegImage.Data, JpegImage.Size);
 #else
        sprintf(Header, "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nContent-Type: image/png\r\nRefresh: 5\r\n\
-Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\"\r\n\r\n",
+Content-Disposition: inline; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\"\r\n\r\n",
            FilePrefix, 1e-6*SpectraBuffer.Freq, 1e-6*SpectraBuffer.Rate*SpectraBuffer.Len/2, (uint32_t)floor(SpectraBuffer.Date+SpectraBuffer.Time));
        Client->Send(Header);
        Client->Send(PngImage.Data, PngImage.Size);
@@ -421,30 +547,50 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
    static int AsyncCallback(uint8_t *Buffer, int Samples, double SampleTime, double SamplePeriod, void *Context)
    { RF_Acq *This = (RF_Acq *)Context;
      return This->AsyncCallback(Buffer, Samples, SampleTime, SamplePeriod); }
-
+/*
+   double RefineTimeStamp(int Samples, double CallbackTime, double SamplePeriod)
+   { if(Async_CallbackTime==0) { Async_CallbackTime=CallbackTime; return CallbackTime; }
+     double Time = CallbackTime-Async_CallbackTime;                          // [sec]
+     if(Time<=0 || Time>=0.5) { Async_CallbackTime=CallbackTime; return CallbackTime; }
+     double TimeErr = Time-SamplePeriod*Samples;                             // [sec]
+     printf("RefineTimeStamp(%d, %14.3fs, %5.3fus) Time:%5.3fs TimeErr:%+8.3fus\n",
+                        Samples, CallbackTime, 1e6*SamplePeriod, Time, 1e6*TimeErr);
+     double TimeErr2 = TimeErr*TimeErr;
+     constexpr double AverBase = 10.0;                                       // [sec]
+     Async_TimeErrRMS = TimeErr2*Time + Async_TimeErrRMS*(AverBase-Time);
+     Async_CallbackTime=CallbackTime;
+     return CallbackTime; }
+*/
    // Samples counts I/Q samples thus it takes two bytes per each sample
    int AsyncCallback(uint8_t *Buffer, int Samples, double SampleTime, double SamplePeriod) // [I/Q samples] [sec] [sec]
    { // printf("AsyncCallback( , 0x%X, %5.3fsec, %8.6fusec)\n", Samples, SampleTime, 1e6*SamplePeriod);
-     uint32_t TimeSlot = floor(SampleTime-0.2);
-     if(TimeSlot!=Async_TimeSlot)
-     { if(Async_Buffer)
-       { Async_Buffer->Allocate(Async_Buffer->Full+Samples*2);
-         memcpy(Async_Buffer->Data+Async_Buffer->Full, Buffer, Samples*2);
+     Async_CallbackCount++;
+     // SampleTime = RefineTimeStamp(Samples, SampleTime, SamplePeriod);
+     uint32_t TimeSlot = floor((SampleTime-0.30)*Async_Slots);               // [slot] timeslot
+     if(TimeSlot!=Async_TimeSlot)                                            // if a new timeslot
+     { if(Async_Buffer)                                                      // if buffer exists already
+       { Async_Buffer->Allocate(Async_Buffer->Full+Samples*2);               // allocate space for the new data
+         memcpy(Async_Buffer->Data+Async_Buffer->Full, Buffer, Samples*2);   // copy the new data
          Async_Buffer->Full += Samples*2;
-         OutQueue.Push(Async_Buffer); }
-       Async_Buffer = OutQueue.New();
+         // printf("AsyncCallback() OutQueue.Push() TimeSlot:%u Date:%u Time:%5.3f Full:%dkB OutQueue.Size:%d\n",
+         //    TimeSlot, Async_Buffer->Date, Async_Buffer->Time, Async_Buffer->Full/1024, (int)OutQueue.Size());
+         if(OutQueue.Size()<4) { OutQueue.Push(Async_Buffer); /* CountLifeTimeSlots+=LifeSlots; */ } // send to the out-queue
+                          else { OutQueue.Recycle(Async_Buffer); printf("AsyncCallback() ... Dropped a slot\n"); }
+         // OutQueue.Push(Async_Buffer);
+       }                                      // and push it to the processing queue
+       Async_Buffer = OutQueue.New();                                        // create new buffer
        Async_Buffer->Freq = Async_CenterFreq;
        // Async_Buffer->Freq += Buffer->Freq * (1e-6*GSM_FreqCorr);              // correct the frequency (sign ?)
        Async_Buffer->Gain = 0.1*OGN_Gain;                                     //
        Async_Buffer->GainSet = OGN_GainIdx;                                   //
-       Async_Buffer->Date = TimeSlot;
-       Async_Buffer->Time = SampleTime-TimeSlot;
-       Async_Buffer->Index = Async_SampleIndex;
+       Async_Buffer->Date = floor(SampleTime);
+       Async_Buffer->Time = SampleTime-Async_Buffer->Date;
+       Async_Buffer->Index = Async_SampleIndex;                              // continious sample index
        Async_Buffer->Rate = SampleRate;
        Async_Buffer->IdxClock = 2;                                           // 2MHz index clock
        Async_Buffer->Full=0;
        Async_TimeSlot=TimeSlot; }
-     Async_Buffer->Allocate(Async_Buffer->Full+Samples*2);
+     Async_Buffer->Allocate(Async_Buffer->Full+Samples*2);                   // if same timeslot just keep adding new data
      memcpy(Async_Buffer->Data+Async_Buffer->Full, Buffer, Samples*2);
      Async_Buffer->Full += Samples*2;
      if(SampleRate==2000000) Async_SampleIndex += Samples;                   // count Index with 2MHz clock
@@ -453,6 +599,10 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
 
    void *ExecAsync(void)
    { // printf("RF_Acq.ExecAsync() ... Start\n");
+     // Async_CallbackTime=0;
+     // Async_TimeStamp   =0;
+     // Async_TimeErrAver =0;
+     // Async_TimeErrRMS  =0;
      time(&StartTime); CountAllTimeSlots=0; CountLifeTimeSlots=0;
      int Priority = Thr.getMaxPriority(); Thr.setPriority(Priority);
      Async_CenterFreq = calcCenterFreq(0);
@@ -475,10 +625,32 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
          Async_SampleIndex=0;
          SDR.setFreqCorrection(FreqCorr); }
        if(SDR.isOpen())
-       { SDR.ReadAsync(AsyncCallback, this);                  // run RF acquisition until told to stop
+       { Async_ReadActive=1;
+         SDR.ReadAsync(AsyncCallback, this, 16, 32768);               // run RF acquisition until told to stop
+         Async_ReadActive=0;
          if(Async_Buffer) { OutQueue.Push(Async_Buffer); Async_Buffer=0; }
        }
        SDR.Close();
+     }
+     return 0; }
+
+   void *ExecAsyncWatchdog(void)
+   { uint32_t PrevCallbackCount=Async_CallbackCount;
+     int IdleTime=0;
+     while(!StopReq)
+     { sleep(1);
+       int Timeout=AsyncTimeout;
+       if((!Async) || (Timeout<=0) || (!Async_ReadActive))
+       { PrevCallbackCount=Async_CallbackCount; IdleTime=0; continue; }
+       uint32_t CallbackCount=Async_CallbackCount;
+       if(CallbackCount!=PrevCallbackCount)
+       { PrevCallbackCount=CallbackCount; IdleTime=0; continue; }
+       IdleTime++;
+       if(IdleTime>=Timeout)
+       { printf("RF_Acq.ExecAsyncWatchdog() ... no async RF data for %d sec => Exit\n", IdleTime);
+         fflush(stdout);
+         StopReq=1;
+         _exit(EXIT_FAILURE); }
      }
      return 0; }
 
@@ -501,17 +673,46 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
               if(BkgNoise_dB<OGN_MinNoise) { if(NewGainIdx<SDR.Gains-1) NewGainIdx++; }    // step the gain up
          else if(BkgNoise_dB>OGN_MaxNoise) { if(NewGainIdx>0) NewGainIdx--; }              // or down if the noise out of limits
        }
+       if(OGN_GainIdx>=0) OGN_SameGainNoiseMeas++;
+       OGN_LastNoise_dB=BkgNoise_dB; time(&OGN_LastNoiseTime);
        OGN_GainBackOff=15; }
      HandleSpectrogramReq();                                                      // produce the spectrogram if requested
      if(NewGainIdx!=OGN_GainIdx)
      { OGN_GainIdx=NewGainIdx; OGN_Gain=SDR.Gain[OGN_GainIdx]; SDR.setTunerGain(OGN_Gain); OGN_GainBackOff=2;
+       OGN_SameGainNoiseMeas=0; APRS_StatusPendingGain=1;
        printf("Stepped OGN.Gain to %3.1fdB\n", 0.1*OGN_Gain); }
    }
+
+   float CalcNoise_dBm(float Noise_dB) const
+   { return RTLSDR_BaseNoise_dBm+Noise_dB-0.1f*OGN_Gain+OGN_RSSIofs; }
+
+   int FormatAPRSmsg(char *Msg, size_t Size)
+   { if((Msg==0) || (Size==0) || (OGN_LastNoiseTime==0)) return 0;
+     bool PrevSent = APRS_StatusLastGainIdx!=(-999);
+     bool Changed = (!PrevSent) || APRS_StatusPendingGain || (OGN_GainIdx!=APRS_StatusLastGainIdx);
+     if(PrevSent && (fabs(OGN_LastNoise_dB-APRS_StatusLastNoise_dB)>=APRS_StatusNoiseDelta_dB)) Changed=1;
+     if(APRS_StatusPendingGain && OGN_SameGainNoiseMeas<APRS_StatusMinNoiseMeas) return 0;
+     if((!PrevSent) && OGN_SameGainNoiseMeas<APRS_StatusMinNoiseMeas) return 0;
+     int Interval = Changed ? APRS_StatusChangedInterval:APRS_StatusStableInterval;
+     if(Interval<=0) return 0;
+     time_t Now; time(&Now);
+     if(APRS_StatusLastTime)
+     { time_t SinceLast=Now-APRS_StatusLastTime;
+       if(SinceLast<APRS_StatusMinInterval) return 0;
+       if(SinceLast<Interval) return 0; }
+     float Gain_dB=0.1f*OGN_Gain;
+     float Noise_dBm=CalcNoise_dBm(OGN_LastNoise_dB);
+     int Len=snprintf(Msg, Size, "RF Gain:%3.1fdB[%d] Noise:%+3.1fdB/%+3.1fdBm",
+                      Gain_dB, OGN_GainIdx, OGN_LastNoise_dB, Noise_dBm);
+     if(Len<0) return -1;
+     Msg[Size-1]=0;
+     APRS_StatusLastTime=Now; APRS_StatusLastGainIdx=OGN_GainIdx;
+     APRS_StatusLastNoise_dB=OGN_LastNoise_dB; APRS_StatusPendingGain=0;
+     return Len<(int)Size ? Len:(int)Size-1; }
 
    void *Exec(void)
    { // printf("RF_Acq.Exec() ... Start\n");
      time(&StartTime); CountAllTimeSlots=0; CountLifeTimeSlots=0;
-     // char Header[256];
      int Priority = Thr.getMaxPriority(); Thr.setPriority(Priority);
      int CurrCenterFreq = calcCenterFreq(0);
      while(!StopReq)
@@ -543,9 +744,6 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
              if(OutQueue.Size()>1) printf("RF_Acq.Exec() ... Half time slot\n");
              if(OutQueue.Size()<4) { OutQueue.Push(Buffer); CountLifeTimeSlots+=LifeSlots; } // send to the out-queue
                               else { OutQueue.Recycle(Buffer); printf("RF_Acq.Exec() ... Dropped a slot\n"); }
-             // if(NewGainIdx!=OGN_GainIdx)
-             // { OGN_GainIdx=NewGainIdx; OGN_Gain=SDR.Gain[OGN_GainIdx]; SDR.setTunerGain(OGN_Gain); OGN_GainBackOff=2;
-             //   printf("Stepped OGN.Gain to %3.1fdB\n", 0.1*OGN_Gain); }
            } else     // RF data Read() failed
            { SDR.Close(); printf("RF_Acq.Exec() ... SDR.Read() failed => SDR.Close()\n"); continue; }
            if(ReadGSM) // if we are to read GSM in the second half-slot
@@ -627,7 +825,7 @@ Content-Disposition: attachment; filename=\"%s_%07.3fMHz_%03.1fMsps_%10dsec.png\
 } ;
 
 // ==================================================================================================
-// 
+//
 
 template <class Float>
  class Inp_Filter
@@ -640,7 +838,8 @@ template <class Float>
    int              Enable;
    ToneFilter<Float> ToneFilt;
 
-   ReuseObjectQueue< SampleBuffer< std::complex<Float> > > OutQueue;
+   // ReuseObjectQueue< SampleBuffer< std::complex<Float> > > OutQueue;
+   ObjectQueue< SampleBuffer< std::complex<Float> > > OutQueue;
 
   public:
 
@@ -731,7 +930,7 @@ template <class Float>
    RPI_GPU_FFT      FFT;
 #elif defined(USE_FFTW3)
    DFT1d<Float>     FFT;                         // FFTsg is slower on Intel but same fast on ARM
-#elif defined(USE_FFTAV)
+#elif defined(WITH_AVFFT)
    DFTav<Float>     FFT;                         // FFTsg is slower on Intel but same fast on ARM
 #else
    DFTsg<Float>     FFT;
@@ -767,8 +966,16 @@ template <class Float>
      FFT.SetSineWindow(Window, FFTsize, (Float)(1.0/sqrt(FFTsize)) );
      return 1; }
 
-  int SerializeSpectra(int OutPipe)                    // write spectra and other data into the pipe or socket
-  {          int Len=Serialize_WriteSync(OutPipe, OutPipeSync);
+  int SerializeAPRSmsg(int OutPipe, const char *Msg)
+  { if((Msg==0) || (Msg[0]==0)) return 0;
+    int Len=Serialize_WriteSync(OutPipe, OutPipeSync);
+    if(Len>=0) { Len=Serialize_WriteName(OutPipe, "APRSmsg"); }
+    if(Len>=0) { Len=Serialize_WriteData(OutPipe, Msg, strlen(Msg)+1); }
+    return Len; }
+
+  int SerializeSpectra(int OutPipe, const char *APRSmsg=0)                    // write spectra and other data into the pipe or socket
+  {          int Len=SerializeAPRSmsg(OutPipe, APRSmsg);
+    if(Len>=0) { Len=Serialize_WriteSync(OutPipe, OutPipeSync); }
     if(Len>=0) { Len=Serialize_WriteName(OutPipe, "FreqCorr"); }
     if(Len>=0) { Len=Serialize_WriteData(OutPipe, (void *)&(RF->FreqCorr),     sizeof(int)   ); }
     if(Len>=0) { Len=Serialize_WriteData(OutPipe, (void *)&(RF->GSM_FreqCorr), sizeof(float) ); }
@@ -800,9 +1007,13 @@ template <class Float>
       }
       if( (OutPipe<0) && (!DataServer.isListenning()) ) return -1;
     }
+    char APRSmsg[APRS_PipeMsg::MaxLen+1];
+    APRSmsg[0]=0;
+    if( (OutPipe>=0) || (DataServer.isListenning() && DataServer.Clients()>0) )
+      RF->FormatAPRSmsg(APRSmsg, sizeof(APRSmsg));
     if(DataServer.isListenning())                              // if data server is open and listenning
     { for(int Idx=0; Idx<DataServer.Clients(); Idx++)          // loop over clients
-      { int Len=SerializeSpectra(DataServer.Client[Idx]);      // serialize same data to every client
+      { int Len=SerializeSpectra(DataServer.Client[Idx], APRSmsg);      // serialize same data to every client
         if(Len<0)
         { printf("Inp_FFT.Exec() ... Dropped a client\n");
           DataServer.Close(Idx); }                             // if anything goes wrong: close this client
@@ -812,7 +1023,7 @@ template <class Float>
       if(Ret>0) printf("Inp_FFT.Exec() ... Accepted new client (%d clients now)\n", DataServer.Clients() );
     }
     if(OutPipe>=0)                                             // if named pipe, not TCP server
-    { int Len=SerializeSpectra(OutPipe);
+    { int Len=SerializeSpectra(OutPipe, APRSmsg);
       if(Len<0) { printf("Inp_FFT.Exec() ... Error while writing to %s\n", OutPipeName); close(OutPipe); OutPipe=(-1); return -1; }
     }
     return 0; }
@@ -878,7 +1089,7 @@ template <class Float>
    int              FFTsize;
 #if defined(USE_FFTW3)
    DFT1d<Float>     FFT;
-#elif defined(USE_FFTAV)
+#elif defined(WITH_AVFFT)
    DFTav<Float>     FFT;
 #else
    DFTsg<Float>     FFT;
@@ -1189,7 +1400,11 @@ template <class Float>
      { RF->SpectrogramQueue.Push(Client); return; }
 #endif
      else if( (strcmp(File, "/time-slot-rf.u8")==0)  || (strcmp(File, "time-slot-rf.u8")==0) )
-     { RF->RawDataQueue.Push(Client); return; }
+     { RF->RawData8Queue.Push(Client); return; }
+     else if( (strcmp(File, "/time-slot-rf.cs16")==0)  || (strcmp(File, "time-slot-rf.cs16")==0) )
+     { RF->RawData16Queue.Push(Client); return; }
+     else if( (strcmp(File, "/time-slot-rf.s16")==0)  || (strcmp(File, "time-slot-rf.s16")==0) )
+     { RF->RawDataEnvQueue.Push(Client); return; }
      // NotFound:
        Client->Send("HTTP/1.0 404 Not Found\r\n\r\n"); Client->SendShutdown(); Client->Close(); delete Client; return;
 
@@ -1206,13 +1421,24 @@ Refresh: 5\r\n\
 \r\n\
 <!DOCTYPE html>\r\n\
 <html>\r\n\
+<head>\r\n\
 ");
      // time_t Now; time(&Now);
      dprintf(Client->SocketFile, "\
 <title>%s RTLSDR-OGN RF processor " STR(VERSION) " status</title>\n\
+<style type=\"text/css\">\n\
+table.status { border-collapse: collapse; font-family: Arial, Helvetica, sans-serif; font-size: 14px; color: #111111; }\n\
+table.status th { background: #dfeaf7; text-align: left; padding: 4px 8px; border: 1px solid #b8c7d8; }\n\
+table.status td { padding: 3px 8px; border: 1px solid #d0d7de; }\n\
+table.status tr:nth-child(odd) td { background: #ffffff; }\n\
+table.status tr:nth-child(even) td { background: #f7fbff; }\n\
+table.status tr:hover td { background: #fff7d6; }\n\
+</style>\n\
+</head>\n\
+<body>\n\
 <b>RTLSDR OGN RF processor " STR(VERSION) "/" __DATE__ "</b><br /><br />\n\n", Host);
 
-     dprintf(Client->SocketFile, "<table>\n<tr><th>System</th><th></th></tr>\n");
+     dprintf(Client->SocketFile, "<table class=\"status\">\n<tr><th>System</th><th></th></tr>\n");
 
      dprintf(Client->SocketFile, "<tr><td>Host name</td><td align=right><b>%s</b></td></tr>\n", Host);
      dprintf(Client->SocketFile, "<tr><td>Configuration file path+name</td><td align=right><b>%s</b></td></tr>\n", ConfigFileName);
@@ -1284,6 +1510,14 @@ Refresh: 5\r\n\
      }
 
      dprintf(Client->SocketFile, "<tr><th>RF</th><th></th></tr>\n");
+     dprintf(Client->SocketFile, "<tr><td>RF.Async</td><td align=right><b>%d</b></td></tr>\n", RF->Async );
+     dprintf(Client->SocketFile, "<tr><td>RF.AsyncTimeout</td><td align=right><b>%d sec</b></td></tr>\n", (int)RF->AsyncTimeout );
+     if(RF->Async)
+     { dprintf(Client->SocketFile, "<tr><td>Timestamp jitter</td><td align=right><b>%4.2f ms</b></td></tr>\n",
+                  1e3*RF->SDR.SampleTimestampJitter());
+       dprintf(Client->SocketFile, "<tr><td>Sample rate error</td><td align=right><b>%+5.2f ppm</b></td></tr>\n",
+                  1e6*RF->SDR.AsyncRateErr);
+     }
      if(RF->OGN_CenterFreq==0)
        dprintf(Client->SocketFile, "<tr><td>RF.FreqPlan</td><td align=right><b>%d: %s</b></td></tr>\n",   RF->HoppingPlan.Plan, RF->HoppingPlan.getPlanName() );
      dprintf(Client->SocketFile, "<tr><td>RF.Device</td><td align=right><b>%d</b></td></tr>\n",                       RF->DeviceIndex);
@@ -1310,7 +1544,12 @@ Refresh: 5\r\n\
      dprintf(Client->SocketFile, "<tr><td>RF.OGN.GainMode</td><td align=right><b>%d</b></td></tr>\n",                 RF->OGN_GainMode);
      dprintf(Client->SocketFile, "<tr><td>RF.OGN.Gain</td><td align=right><b>[%d] %4.1f dB</b></td></tr>\n",  RF->OGN_GainIdx, 0.1*RF->OGN_Gain);
      if(RF->OGN_GainIdx>=0)
-       dprintf(Client->SocketFile, "<tr><td>Measured noise</td><td align=right><b>%4.1f dB</b></td></tr>\n",           RF->NoiseMap[RF->OGN_GainIdx]);
+     { float Noise_dB=RF->NoiseMap[RF->OGN_GainIdx];
+       dprintf(Client->SocketFile, "<tr><td>Measured noise</td><td align=right><b>%4.1f dB / %.0f dBm [%d]</b></td></tr>\n",
+                     Noise_dB, RF->CalcNoise_dBm(Noise_dB), RF->OGN_SameGainNoiseMeas); }
+     dprintf(Client->SocketFile, "<tr><td>RF.OGN.RSSIofs</td><td align=right><b>%+4.1f dB</b></td></tr>\n",     RF->OGN_RSSIofs);
+     dprintf(Client->SocketFile, "<tr><td>RF.APRS.StatusInterval</td><td align=right><b>%d/%d/%d sec</b></td></tr>\n",
+                     RF->APRS_StatusMinInterval, RF->APRS_StatusChangedInterval, RF->APRS_StatusStableInterval);
      dprintf(Client->SocketFile, "<tr><td>RF.OGN.MinNoise</td><td align=right><b>%4.1f dB</b></td></tr>\n",           RF->OGN_MinNoise);
      dprintf(Client->SocketFile, "<tr><td>RF.OGN.MaxNoise</td><td align=right><b>%4.1f dB</b></td></tr>\n",           RF->OGN_MaxNoise);
      dprintf(Client->SocketFile, "<tr><td>RF.OGN.StartTime</td><td align=right><b>%5.3f sec</b></td></tr>\n",         RF->OGN_StartTime);
@@ -1332,7 +1571,9 @@ RF spectrograms:\r\n\
 <a href='spectrogram.jpg'>OGN</a><br />\r\n\
 <a href='gsm-spectrogram.jpg'>GSM frequency calibration</a><br />\r\n\
 <br /><br />\r\n\
-<a href='time-slot-rf.u8'>RF raw data</a> of a time-slot (8-bit unsigned I/Q) - a 2 MB binary file !<br />\r\n\
+<a href='time-slot-rf.u8'>RF I/Q data</a> of a time-slot (8-bit unsigned)<br />\r\n\
+<a href='time-slot-rf.cs16'>RF I/Q data</a> of a time-slot (16-bit signed scale:2x)<br />\r\n\
+<a href='time-slot-rf.s16'>RF envelope data</a> of a time-slot (16-bit scale:4x)<br />\r\n\
 ");
 #else
      Client->Send("\
@@ -1341,11 +1582,13 @@ RF spectrograms:\r\n\
 <a href='spectrogram.png'>OGN</a><br />\r\n\
 <a href='gsm-spectrogram.png'>GSM frequency calibration</a><br />\r\n\
 <br /><br />\r\n\
-<a href='time-slot-rf.u8'>RF raw data</a> of a time-slot (8-bit unsigned I/Q) - a 2 MB binary file !<br />\r\n\
+<a href='time-slot-rf.u8'>RF I/Q data</a> of a time-slot (8-bit unsigned)<br />\r\n\
+<a href='time-slot-rf.cs16'>RF I/Q data</a> of a time-slot (16-bit signed scale:2x)<br />\r\n\
+<a href='time-slot-rf.s16'>RF envelope data</a> of a time-slot (16-bit scale:4x)<br />\r\n\
 ");
 #endif
 
-     Client->Send("</html>\r\n");
+     Client->Send("</body>\r\n</html>\r\n");
      Client->SendShutdown(); Client->Close(); delete Client; }
 
 } ;
@@ -1361,8 +1604,9 @@ RF spectrograms:\r\n\
 
   HTTP_Server<float> HTTP(&RF, &FFT, &GSM);      // HTTP server to show status and spectrograms
 
-void SigHandler(int signum) // Signal handler, when user pressed Ctrl-C or process stops for whatever reason
-{ RF.StopReq=1; }
+void SigHandler(int SigNum) // Signal handler, when user pressed Ctrl-C or process stops for whatever reason
+{ printf("Signal #%d received => Exit\n", SigNum);
+  RF.StopReq=1; }
 
 // ----------------------------------------------------------------------------------------------------
 
@@ -1397,6 +1641,11 @@ int SetUserValue(const char *Name, float Value)
   if(strcmp(Name, "RF.OGN.SaveRawData")==0)
   { RF.OGN_SaveRawData=(int)floor(Value+0.5);
     printf("RF.OGN.SaveRawData=%d\n", RF.OGN_SaveRawData);
+    return 1; }
+  if(strcmp(Name, "RF.AsyncTimeout")==0)
+  { RF.AsyncTimeout=(int)floor(Value+0.5);
+    if(RF.AsyncTimeout<0) RF.AsyncTimeout=0;
+    printf("RF.AsyncTimeout=%d sec\n", (int)RF.AsyncTimeout);
     return 1; }
   if(strcmp(Name, "RF.GSM.Gain")==0)
   { RF.GSM_Gain=(int)floor(10*Value+0.5);
@@ -1440,6 +1689,12 @@ int PrintUserValues(void)
     for(std::map<int, float>::iterator it=RF.NoiseMap.begin(); it!=RF.NoiseMap.end(); ++it)
     { printf(" %3.1fdB[%d]", it->second, it->first); }
     printf("\n"); }
+  long int RSS=getProcRSS();
+  if(RF.Async)
+  { printf("Timestamp jitter: %4.2f ms\n", 1e3*RF.SDR.SampleTimestampJitter());
+    printf("Sample rate error: %+5.2f ppm\n", 1e6*RF.SDR.AsyncRateErr); }
+  printf("RF.AsyncTimeout=%d sec\n", (int)RF.AsyncTimeout);
+  if(RSS>0) printf("Memory Resident Set Size: %3.1f MB\n", (double)RSS/0x100000);
   return 0; }
 
 int UserCommand(char *Cmd)
@@ -1471,7 +1726,7 @@ int main(int argc, char *argv[])
   const char *ConfigFileName = "rtlsdr-ogn.conf";
   if(argc>1) ConfigFileName = argv[1];
 
-  setDefaultCall();
+  setDefaultCall();                         // set default APRS call in case the config does not contain it
 
   config_t Config;
   config_init(&Config);
@@ -1523,9 +1778,9 @@ int main(int argc, char *argv[])
   { if(fgets(Cmd, 128, stdin)==0) break;
     UserCommand(Cmd); }
 
+  if(!RF.StopReq) printf("User input EOF => Exit\n");
+
   sleep(4);
   RF.Stop();
 
   return 0; }
-
-

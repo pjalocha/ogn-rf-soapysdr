@@ -1,4 +1,4 @@
-VERSION := 0.2.7
+VERSION := 0.3.3
 
 # use or not the GPU on the classical Raspberry Pi
 # USE_RPI_GPU_FFT = 1
@@ -57,6 +57,11 @@ else
 LIBS += -lfftw3 -lfftw3f
 endif
 
+ifdef USE_FFTAV
+FLAGS += -DWITH_AVFFT
+LIBS += -lavcodec -lavutil
+endif
+
 ifdef USE_CLFFT
 GPU_FLAGS = -DUSE_CLFFT
 LIBS += -lOpenCL -lclFFT
@@ -66,14 +71,14 @@ FLAGS += -DVERSION=$(VERSION).$(ARCH)
 
 all:    ogn-rf-soapysdr ogn-rf
 
-ogn-rf:       Makefile ogn-rf.cc rtlsdr.h thread.h fft.h buffer.h image.h sysmon.h pulsefilter.h tonefilter.h boxfilter.h serialize.h socket.h freqplan.h
+ogn-rf:       Makefile ogn-rf.cc rtlsdr.h thread.h fft.h buffer.h image.h sysmon.h pulsefilter.h tonefilter.h boxfilter.h serialize.h socket.h freqplan.h dataserver.h intmath.h aprsmsg.h jpeg-compr.h png-compr.h
 	g++ $(FLAGS) $(GPU_FLAGS) -o ogn-rf ogn-rf.cc format.cpp serialize.cpp fftsg_float.cpp $(GPU_SRC) $(LIBS) -lrtlsdr
 ifdef USE_RPI_GPU_FFT
 	sudo chown root ogn-rf
 	sudo chmod a+s  ogn-rf
 endif
 
-ogn-rf-soapysdr:	Makefile ogn-rf-soapysdr.cc thread.h fft.h buffer.h image.h sysmon.h serialize.h socket.h freqplan.h
+ogn-rf-soapysdr:	Makefile ogn-rf-soapysdr.cc thread.h fft.h buffer.h image.h sysmon.h serialize.h socket.h freqplan.h dataserver.h jpeg-compr.h png-compr.h
 	g++ $(FLAGS) $(GPU_FLAGS) -o ogn-rf-soapysdr ogn-rf-soapysdr.cc format.cpp serialize.cpp fftsg_float.cpp $(GPU_SRC) $(LIBS) -lSoapySDR
 ifdef USE_RPI_GPU_FFT
 	sudo chown root ogn-rf-soapysdr

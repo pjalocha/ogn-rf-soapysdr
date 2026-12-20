@@ -1,23 +1,3 @@
-/*
-    OGN - Open Glider Network - http://glidernet.org/
-    Copyright (c) 2015 The OGN Project
-
-    A detailed list of copyright holders can be found in the file "AUTHORS".
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this software.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
 #include <stdint.h>
 #include <string.h>
 #include <png.h>
@@ -33,7 +13,7 @@ class PNG
    size_t Allocated;                             // allocated storage
    static const size_t AllocUnit = 8192;         // storage will be allocated in blocks
 
-   size_t Reallocate(size_t NewSize)            // reallocate JPEG storage to a new (bigger) size
+   size_t Reallocate(size_t NewSize)             // reallocate PNG storage to a new (bigger) size
    { // printf("Reallocate(%lu)\n", NewSize);
      Data=(uint8_t *)realloc(Data, NewSize);
      if(Data==0) { Allocated=0; Size=0; return 0; } // return zero if not possible to reallocate
@@ -63,6 +43,16 @@ class PNG
    // { printf("Flush() Size=%lu\n", Size); }
 
    int Compress_MONO8(uint8_t *Image, int Width, int Height, int Rot=0)        // compress a grey-scale image
+   { return Compress(Image, PNG_COLOR_TYPE_GRAY, Width, Height, Rot); }
+
+   // int Compress_RGB(uint8_t *Image, int Width, int Height, int Rot=0)          // compress an RGB bitmap
+   // { return Compress(Image, PNG_COLOR_TYPE_RGB, Width, Height, Rot); }
+
+   int Compress_RGBA(uint32_t *Image, int Width, int Height, int Rot=0)        // compress an Android-type bitmap
+   { return Compress(Image, PNG_COLOR_TYPE_RGB_ALPHA, Width, Height, Rot); }
+
+   template <class PixelType>
+    int Compress(PixelType *Image, uint8_t ImageColorType, int Width, int Height, int Rot=0)
    { Size=0;
 
      png_structp Struct = png_create_write_struct(PNG_LIBPNG_VER_STRING, 0, 0, 0);
@@ -74,26 +64,26 @@ class PNG
 
      if(Rot)
      { png_set_IHDR(Struct, Info, Height, Width,
-                    8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_NONE,
+                    8, ImageColorType, PNG_INTERLACE_NONE,
                     PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
        png_write_info(Struct, Info);
-       uint8_t Line[Height];
+       PixelType Line[Height];
        for(int Row=0; Row<Width; Row++)
-       { uint8_t *Src = Image + (Width-Row-1);
-         uint8_t *Dst = Line;
+       { PixelType *Src = Image + (Width-Row-1);
+         PixelType *Dst = Line;
          for(int Pixel=0; Pixel<Height; Pixel++)
          { *Dst++ = *Src; Src+=Width; }
-         png_write_row(Struct, Line); }
+         png_write_row(Struct, (png_const_bytep)Line); }
      }
      else
      { png_set_IHDR(Struct, Info, Width, Height,
-                    8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_NONE,
+                    8, ImageColorType, PNG_INTERLACE_NONE,
                     PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
        // printf("Size=%lu this=%016lX\n", Size, (uint64_t)this);
        png_write_info(Struct, Info);
        for(int Row=0; Row<Height; Row++)
        { // printf("Row %3d: Size=%lu\n", Row, Size);
-         png_write_row(Struct, Image+(Row*Width)); }
+         png_write_row(Struct, (png_const_bytep)(Image+(Row*Width))); }
      }
 
      png_write_end(Struct, Info);

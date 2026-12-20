@@ -177,6 +177,13 @@ template <class Type>
      Cond.Unlock();
      return Size; }
 
+   Type *New(void)                     // create new (or re-use and old) object
+   { Type *Obj = new Type;             // create a new object and return it
+     return Obj; }                     // return pointer to the object which can be now used
+
+   void Recycle(Type *Obj)                   // call when object no longer needed
+   { delete Obj; }
+
 } ;
 
 #define WITH_DEQUEUE

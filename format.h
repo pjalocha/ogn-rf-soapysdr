@@ -1,23 +1,3 @@
-/*
-    OGN - Open Glider Network - http://glidernet.org/
-    Copyright (c) 2015 The OGN Project
-
-    A detailed list of copyright holders can be found in the file "AUTHORS".
-
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
-
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
-
-    You should have received a copy of the GNU General Public License
-    along with this software.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
 #ifndef  __FORMAT_H__
 #define  __FORMAT_H__
 
@@ -40,7 +20,7 @@ void Format_Hex( void (*Output)(char), uint64_t Word );
 // void Format_Hex( void (*Output)(char), uint32_t Word, uint8_t Digits);
 void Format_MAC( void (*Output)(char), const uint8_t *MAC, uint8_t Len=6);
 
-void Format_HexBytes( void (*Output)(char), const uint8_t *Byte, uint8_t Bytes);
+void Format_HexBytes( void (*Output)(char), const uint8_t *Byte, uint16_t Bytes);
 
 void Format_UnsDec ( void (*Output)(char), uint16_t Value, uint8_t MinDigits=1, uint8_t DecPoint=0);
 void Format_SignDec( void (*Output)(char),  int16_t Value, uint8_t MinDigits=1, uint8_t DecPoint=0, uint8_t NoPlus=0);
@@ -54,6 +34,34 @@ void Format_SignDec( void (*Output)(char),  int64_t Value, uint8_t MinDigits=1, 
 uint8_t Format_String(char *Out, const char *String);
 uint8_t Format_String(char *Out, const char *String, uint8_t MinLen, uint8_t MaxLen);
 
+// Write JSON-escaped string contents (without surrounding quotes). The bounded
+// overload is for protocol fields that are not guaranteed to be NUL-terminated.
+inline uint32_t Format_JSONString(char *Out, const char *String, uint32_t MaxLen)
+{ if(String==0) return 0;
+  static const char Hex[]="0123456789ABCDEF";
+  uint32_t Len=0;
+  for(uint32_t Idx=0; Idx<MaxLen && String[Idx]; Idx++)
+  { uint8_t Char=(uint8_t)String[Idx];
+    switch(Char)
+    { case '"': case '\\': Out[Len++]='\\'; Out[Len++]=(char)Char; break;
+      case '\b': Out[Len++]='\\'; Out[Len++]='b'; break;
+      case '\f': Out[Len++]='\\'; Out[Len++]='f'; break;
+      case '\n': Out[Len++]='\\'; Out[Len++]='n'; break;
+      case '\r': Out[Len++]='\\'; Out[Len++]='r'; break;
+      case '\t': Out[Len++]='\\'; Out[Len++]='t'; break;
+      default:
+        if(Char<0x20)
+        { Out[Len++]='\\'; Out[Len++]='u'; Out[Len++]='0'; Out[Len++]='0';
+          Out[Len++]=Hex[Char>>4]; Out[Len++]=Hex[Char&0x0F]; }
+        else Out[Len++]=(char)Char;
+    }
+  }
+  return Len;
+}
+
+inline uint32_t Format_JSONString(char *Out, const char *String)
+{ return Format_JSONString(Out, String, 0xFFFFFFFFU); }
+
 uint8_t Format_UnsDec (char *Out, uint32_t Value, uint8_t MinDigits=1, uint8_t DecPoint=0);
 uint8_t Format_SignDec(char *Out,  int32_t Value, uint8_t MinDigits=1, uint8_t DecPoint=0, uint8_t NoPlus=0);
 
@@ -66,7 +74,7 @@ uint8_t Format_Hex(char *Output, uint32_t Word );
 uint8_t Format_Hex(char *Output, uint32_t Word, uint8_t Digits);
 uint8_t Format_Hex(char *Output, uint64_t Word );
 
-uint8_t Format_HexBytes(char *Output, const uint8_t *Byte, uint8_t Bytes);
+uint16_t Format_HexBytes(char *Output, const uint8_t *Byte, uint16_t Bytes);
 
 // uint8_t Format_Hex(char *Output, const uint8_t *Bytes, uint8_t Len );
 
